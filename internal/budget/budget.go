@@ -339,7 +339,10 @@ func AllOf(keys []access.Key, now time.Time) [][]Status {
 					x.prefix.models = scopeModels(l)
 				}
 				kept.Lock()
-				if e, ok := kept.of[w]; ok {
+				// window keys a start by its second: what was kept is
+				// another limit's when that one started in the same
+				// second (a 10-day limit made a 5-hour one at once)
+				if e, ok := kept.of[w]; ok && e.prefix.start.Equal(start) {
 					x.prefix, x.cur = e.prefix, e.cur
 				}
 				kept.Unlock()
@@ -520,6 +523,9 @@ func (r *Refusal) Error() string {
 	on := ""
 	if len(r.Models) > 0 {
 		on = " on " + strings.Join(r.Models, ", ")
+	}
+	if r.Period == "total" {
+		return fmt.Sprintf("magpie gateway key %q has used %s%s of its total limit; it stays refused until the limit is reset or raised", r.Key, what, on)
 	}
 	return fmt.Sprintf("magpie gateway key %q has used %s%s for this %s; it resets at %s",
 		r.Key, what, on, (&access.Limit{Period: r.Period, Days: r.Days, Hours: r.Hours}).Per(), r.Reset.Format("2006-01-02 15:04 MST"))
