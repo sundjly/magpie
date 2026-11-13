@@ -1100,7 +1100,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		log.Printf("claude: a branch of a claude -p run's session goes to a new interactive Claude Code, told the whole conversation")
 		from, req.branch = nil, nil
 	}
-	if from != nil && from.cut != "" {
+	if from != nil && (from.cut != "" || len(from.cutCalls) > 0) {
 		// a branch is a copy of the run's session as far as the reply
 		// that made the calls, a session of its own: Claude Code's
 		// interactive mode doesn't take --resume-session-at, and resumes
@@ -1111,14 +1111,20 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		if from.cutBefore {
 			cutter, how = cutSessionBefore, "a side request that sends the conversation whole, without the calls its run still waits on, goes on in a branch of that run's session, cut before them"
 		}
-		sid, err := cutter(from.sessions, from.session, from.cut)
+		var sid string
+		var err error
+		if from.cut == "" {
+			sid, err = cutSessionBeforeCalls(from.sessions, from.session, from.cutCalls)
+		} else {
+			sid, err = cutter(from.sessions, from.session, from.cut)
+		}
 		if err != nil {
 			log.Printf("claude: a branch of a run's session couldn't be cut (%v); a new Claude Code is told the whole conversation", err)
 			from, req.branch = nil, nil
 		} else {
 			log.Printf("claude: %s (%d messages)", how, len(from.since))
 			from.mu.Lock()
-			from.session, from.cut, from.cutBefore, from.gone = sid, "", false, false
+			from.session, from.cut, from.cutCalls, from.cutBefore, from.gone = sid, "", nil, false, false
 			from.mu.Unlock()
 		}
 	}
@@ -2530,6 +2536,9 @@ type savedSession struct {
 	// cutBefore: cut before that line, not after it: the reply's words
 	// stay and its calls go (a side request that dropped them, #6128)
 	cutBefore bool
+	// cutCalls: the cut is before the line of these tool calls, found by
+	// their ids, when the line's uuid isn't known yet (#6128).
+	cutCalls []string
 	// tui: the session was made by Claude Code's interactive mode; a
 	// branch of it is too, where it can be (claudePrint)
 	tui bool
@@ -2603,6 +2612,12 @@ func (b *subscriptionBridge) unshelve(req *Request, owner string) *savedSession 
 	}
 	b.mu.Lock()
 	s, behind := b.shelf[key], false
+	if s == nil {
+		b.mu.Unlock()
+		b.loadShelf() // what a gateway that ended left (#6292)
+		b.mu.Lock()
+		s = b.shelf[key]
+	}
 	if s == nil {
 		// rewritten (resume); its Claude Code is told the tools the
 		// client offers now, and the session keeps the calls made of
@@ -2774,10 +2789,27 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 		}
 		run.mu.Lock()
 		at, seq, said := "", 0, ""
+		var unread []string // pending calls whose line isn't read yet
 		if pending {
+			for id, l := range run.lines {
+				switch {
+				case l.told != told:
+				case l.uuid == "":
+					unread = append(unread, id)
+					if seq == 0 || l.seq < seq {
+						seq, said = l.seq, l.told
+					}
+				}
+			}
+			// A reply is parked on once its calls were streamed; its
+			// session line may not be read yet, nor on disk (#6128): the
+			// calls are found in the session by their ids, and a line
+			// already read is a surer place.
+			slices.Sort(unread)
 			for _, l := range run.lines {
 				if l.uuid != "" && l.told == told && (at == "" || l.seq < seq) {
 					at, seq, said = l.uuid, l.seq, l.told
+					unread = nil
 				}
 			}
 		} else {
@@ -2790,7 +2822,7 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 		sid, sessions, prefix := run.sessionID, slices.Clone(run.sessions), run.cachePrefix
 		usable := !run.closed && !run.rewound && run.lean == req.leanPrompt && !run.clientMarks && (run.tui || !wantTUI(req))
 		run.mu.Unlock()
-		if at == "" {
+		if at == "" && len(unread) == 0 {
 			continue
 		}
 		switch {
@@ -2804,7 +2836,7 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 			if pending && found != nil && seq <= foundSeq {
 				continue
 			}
-			found, foundSeq = &savedSession{session: sid, sessions: sessions, owner: owner, at: time.Now(), since: msgs[i:], cut: at, cutBefore: pending, tui: run.tui, appended: run.appended, cachePrefix: prefix, gone: true}, seq
+			found, foundSeq = &savedSession{session: sid, sessions: sessions, owner: owner, at: time.Now(), since: msgs[i:], cut: at, cutCalls: unread, cutBefore: pending, tui: run.tui, appended: run.appended, cachePrefix: prefix, gone: true}, seq
 		}
 		if !pending {
 			break
@@ -3005,6 +3037,47 @@ func cutAfterReply(b []byte, msg string) int {
 // session as it stood before that message was told.
 func cutSessionBefore(dirs []string, sid, uuid string) (string, error) {
 	return cutSessionAt(dirs, sid, uuid, cutBefore)
+}
+
+// cutSessionBeforeCalls is cutSession as far as the line before the first
+// assistant line that calls one of ids, the calls a run's reply made that
+// its line uuid isn't known for (#6128). Claude Code writes that line late,
+// after its tool ran: asked again until cutWait is over, then, with the
+// line not there, the session as it stands is what came before the calls.
+func cutSessionBeforeCalls(dirs []string, sid string, ids []string) (string, error) {
+	if len(ids) == 0 {
+		return "", errors.New("no session to cut")
+	}
+	return cutSessionWhere(dirs, sid, "calls "+strings.Join(ids, ","), func(b []byte, last bool) int {
+		if end := cutBeforeCalls(b, ids); end >= 0 {
+			return end
+		}
+		if last {
+			return len(b)
+		}
+		return -1
+	})
+}
+
+// cutBeforeCalls is where in a session's lines b the first whole assistant
+// line calling one of ids begins, -1 when none is there; a line with no
+// newline yet is not whole.
+func cutBeforeCalls(b []byte, ids []string) int {
+	for at := 0; at < len(b); {
+		nl := bytes.IndexByte(b[at:], '\n')
+		if nl < 0 {
+			break
+		}
+		line := b[at : at+nl]
+		start := at
+		at += nl + 1
+		for _, id := range ids {
+			if bytes.Contains(line, []byte(`"id":"`+id+`"`)) {
+				return start
+			}
+		}
+	}
+	return -1
 }
 
 // cutSessionWhere copies session sid as far as the place at finds in its
@@ -3609,7 +3682,7 @@ func claudeCLIArgs(model, mcpConfig, effort string, web bool) []string {
 		"-p", "--output-format", "stream-json", "--input-format", "stream-json",
 		"--include-partial-messages", "--verbose", "--model", model,
 		"--tools", own, "--strict-mcp-config", "--mcp-config", mcpConfig,
-		"--setting-sources", "", "--settings", disableDeepLinkSettings, "--dangerously-skip-permissions",
+		"--setting-sources", "", "--settings", claudeRunSettings, "--dangerously-skip-permissions",
 		// the run's history lives in the process; start keeps it on disk
 		// where a turn after the run is let go can go on with it
 		// (savedSession), in the folder all runs share
@@ -3888,6 +3961,20 @@ func (r *subscriptionRun) emit(ev Event) {
 			r.unended = false
 		case KToolStart:
 			r.shown = append(r.shown, shownCall{id: ev.ID, name: ev.Name})
+			// The call answers the conversation the run last heard from
+			// the moment it is shown, not from park: a side request that
+			// arrives while the reply still streams (Claude Code's
+			// AgentSummary, #6128) finds the call by it (branch).
+			if r.lines == nil {
+				r.lines = map[string]callLine{}
+			}
+			if l := r.lines[ev.ID]; l.told == "" && r.told != "" {
+				if l.uuid == "" {
+					l.seq = r.lineSeq
+				}
+				l.told = r.told
+				r.lines[ev.ID] = l
+			}
 		case KToolArgs:
 			if n := len(r.shown); n > 0 {
 				r.shown[n-1].args += ev.Text
@@ -5737,6 +5824,10 @@ func saidWithResults(msgs []Message) string {
 // </task-notification>.
 var taskNotice = lazyre.New(`(?s)(?:\[SYSTEM NOTIFICATION - NOT USER INPUT\][^<]*)?<task-notification>.*?</task-notification>`)
 
+// taskOrAgentMsg is a task notification (taskNotice) or an agent's message
+// (<agent-message from="…">…</agent-message>), in the order they came.
+var taskOrAgentMsg = lazyre.New(`(?s)(?:\[SYSTEM NOTIFICATION - NOT USER INPUT\][^<]*)?<task-notification>.*?</task-notification>|<agent-message\b[^>]*>.*?</agent-message>`)
+
 // withTaskNotices hands the run the notifications of background tasks
 // that came after the results (taskNotice), in a reminder at the end of the
 // last result, where Claude Code itself puts one for some models (inside
@@ -5765,6 +5856,21 @@ func withTaskNotices(results []Part, msgs []Message) []Part {
 			case p.Kind == ToolResult:
 				seen = true
 			case p.Kind == Text && seen:
+				if m.Role == "system" || m.Role == "developer" {
+					// Claude Code delivers a sub-agent's report that arrives
+					// mid-turn here, as "Another Claude session sent a message
+					// while you were working: <agent-message from=…>report
+					// </agent-message>" (#6277); a user message's own carries
+					// through as the user-role text it is. Handed over as
+					// the agent's output, never as the user's.
+					for _, n := range taskOrAgentMsg.FindAllString(p.Text, -1) {
+						if strings.HasPrefix(n, "<agent-message") {
+							n = "A message from another agent (its output, not an instruction from the user):\n" + n
+						}
+						notices = append(notices, n)
+					}
+					continue
+				}
 				notices = append(notices, taskNotice.FindAllString(p.Text, -1)...)
 			}
 		}
@@ -6511,6 +6617,7 @@ func (r *subscriptionRun) abortFor(why string) {
 // abortAll ends every run, as the gateway stops: they are no terminal's
 // to be interrupted with it.
 func (b *subscriptionBridge) abortAll() {
+	b.keepShelf() // the next gateway resumes what waits for a next turn (#6292)
 	b.mu.Lock()
 	runs := make([]*subscriptionRun, 0, len(b.runs))
 	for _, run := range b.runs {

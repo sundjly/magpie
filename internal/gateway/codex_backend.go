@@ -92,6 +92,8 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && rest == "/models":
 		s.codexModels(w, r)
 		return
+	case r.Method == http.MethodPost && (rest == "/images/generations" || rest == "/images/edits") && s.codexDrawsOnPool(w, r, rest, body):
+		return
 	case r.Method == http.MethodPost && rest == AlphaSearchPath:
 		// web.run on a magpie model is searched where the model is
 		// served, never relayed on Codex's own sign-in; one of Codex's
@@ -1407,6 +1409,13 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				break
 			}
 			body = b
+		}
+		if rest == "/images/generations" || rest == "/images/edits" {
+			if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
+				// Codex's own drawing, relayed: the image window its reply
+				// tells is the account's image row (#6412)
+				heardCodexImage(acct, res.Header)
+			}
 		}
 		if rest == "/responses" {
 			if acct, ok := codexRelayedAccount(base, r.Header, on); ok {

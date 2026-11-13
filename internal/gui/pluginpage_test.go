@@ -2,12 +2,15 @@ package gui
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -187,7 +190,10 @@ func TestPluginPageReadsWhatItDeclared(t *testing.T) {
 	if w := post("/api/plugin-pages/options", `{"spec":`+string(offSpec)+`,"options":{"x":1}}`); w.Code == 200 {
 		t.Errorf("another plugin's options set: %d", w.Code)
 	}
-	if !pageSetAllowed("x", time.Now()) || pageSetAllowed("x", time.Now()) || !pageSetAllowed("x", time.Now().Add(2*time.Second)) {
+	// a key of this run's own: the limiter is package state, and the
+	// last call leaves "now + 2s" in it for the next -count round
+	key := "x" + time.Now().String()
+	if !pageSetAllowed(key, time.Now()) || pageSetAllowed(key, time.Now()) || !pageSetAllowed(key, time.Now().Add(2*time.Second)) {
 		t.Error("pageSetAllowed")
 	}
 }
@@ -455,6 +461,18 @@ func TestPluginPageWebComesAsOneDocument(t *testing.T) {
 	csp := w.Header().Get("Content-Security-Policy")
 	if n := strings.Count(csp, "'sha256-"); n != 3 || !strings.Contains(csp, "data:") {
 		t.Errorf("hashes of the three scripts: %s", csp)
+	}
+	// each hash is the sha256 of the exact bytes between the tags, as served
+	inl := regexp.MustCompile(`(?s)<script>(.*?)</script>`)
+	got := inl.FindAllStringSubmatch(body, -1)
+	if len(got) != 3 {
+		t.Fatalf("inline scripts: %d in %s", len(got), body)
+	}
+	for _, m := range got {
+		sum := sha256.Sum256([]byte(m[1]))
+		if h := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"; !strings.Contains(csp, h) {
+			t.Errorf("served script %q has hash %s, not in the policy: %s", m[1], h, csp)
+		}
 	}
 	// not in a browser (the desktop window): files as they are
 	mux = http.NewServeMux()

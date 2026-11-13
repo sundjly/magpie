@@ -42,7 +42,7 @@ magpie.plugin("sessions", (ctx) => {
   const folderBoxes = new Map(); // each folder's box as drawn, by cwd
   let openedFor = "";         // the agent the folders were first unfolded for
   let detail = "";            // the session opened to its details
-  const talkOpen = new Set(); // sessions whose conversation is shown, by agent/id
+  const talkOpen = new Set(); // conversations whose sheet was opened, by agent/id
   const talks = new Map();    // what was said in them, as read, by agent/id
   // A session's subagents sit under it, folded (#2261): the conversations
   // its agent started inside it (Claude Code, Qoder, OpenCode, Kimi Code:
@@ -66,6 +66,12 @@ magpie.plugin("sessions", (ctx) => {
   let speeds = new Map();
   let speedT = 0;
   let speedBusy = false;
+  // speedSkips: ticks left before the next ask while no session has a
+  // speed: nothing heard in curveForget, so a new one's curve, kept by
+  // the gateway, shows within speedRestTicks seconds, and a resting page
+  // asks a fifth as often
+  let speedSkips = 0;
+  const speedRestTicks = 5;
   let speedPop = null;    // { anchor, draw } of the popover open
   let focus = null;           // { agent, id, until }: a session to bring into sight once drawn
   let recordingBusy = false;
@@ -389,7 +395,7 @@ magpie.plugin("sessions", (ctx) => {
         if (!await confirmAction(t("Stop recording and clear saved conversations"), t("Delete all locally recorded gateway conversation content? Usage totals and native session files are kept."), t("Delete"))) return;
         recordingBusy = true;
         clear.disabled = true;
-        try { await api("sessions/recording", { clear: true }); talks.clear(); await load(); }
+        try { await api("sessions/recording", { clear: true }); talks.clear(); await load(); for (const b of document.querySelectorAll(".sess-sheet .sess-talk")) b.again?.(); }
         catch (err) { status(err.message, "err"); }
         finally { recordingBusy = false; draw(); }
       };
@@ -1230,7 +1236,6 @@ magpie.plugin("sessions", (ctx) => {
   // subRow is one subagent of s: what it was asked, the agent it ran as,
   // and a click shows what was said in it
   function subRow(s, sa, d) {
-    const k = s.agent + "/" + s.id + "/" + sa.id;
     const wrap = el("div", "sm-sub");
     wrap.style.setProperty("--sub-in", String(d));
     const r = el("button", "row sm-sub-row");
@@ -1240,23 +1245,13 @@ magpie.plugin("sessions", (ctx) => {
     who.append(el("span", "name", sa.title || sa.kind || sa.id),
       el("span", "sub", [sa.title ? sa.kind : "", sa.last || sa.start ? ago(sa.last || sa.start) : "", sa.id.slice(0, 8)].filter(Boolean).join(" · ")));
     r.append(who);
-    const box = el("div", "sess-talk");
-    box.dataset.talk = k;
-    const show = () => {
-      const on = talkOpen.has(k);
-      r.setAttribute("aria-expanded", String(on));
-      wrap.classList.toggle("open", on);
-      box.hidden = !on;
-      if (on) drawTalk(box, s, sa.id);
-    };
+    r.setAttribute("aria-haspopup", "dialog");
     r.onclick = (e) => {
       e.stopPropagation();
       if (window.getSelection()?.toString()) return;
-      if (talkOpen.has(k)) talkOpen.delete(k); else talkOpen.add(k);
-      show();
+      talkSheet(s, sa);
     };
-    wrap.append(r, box);
-    show();
+    wrap.append(r);
     return wrap;
   }
 
@@ -1287,26 +1282,11 @@ magpie.plugin("sessions", (ctx) => {
     sessUsageDetail(d, s, line);
     if (s.path) line(t("File"), s.path + (s.files > 1 ? " " + t("+{n} more", { n: s.files - 1 }) : ""));
     if (s.transcript) {
-      const box = el("div", "sess-talk");
-      box.dataset.talk = s.agent + "/" + s.id;
-      const b = el("button", "text sess-talk-btn");
+      const b = el("button", "text sess-talk-btn", t("Show conversation"));
       b.type = "button";
-      const show = () => {
-        const on = talkOpen.has(s.agent + "/" + s.id);
-        b.textContent = t(on ? "Hide conversation" : "Show conversation");
-        b.setAttribute("aria-expanded", String(on));
-        box.hidden = !on;
-        if (on) drawTalk(box, s);
-      };
-      b.onclick = (e) => {
-        e.stopPropagation();
-        const k = s.agent + "/" + s.id;
-        if (talkOpen.has(k)) talkOpen.delete(k); else talkOpen.add(k);
-        show();
-      };
+      b.setAttribute("aria-haspopup", "dialog");
+      b.onclick = (e) => { e.stopPropagation(); talkSheet(s); };
       line(t("Conversation"), b, exportBtn(s));
-      d.append(box);
-      show();
     }
     return d;
   }
@@ -1410,7 +1390,7 @@ magpie.plugin("sessions", (ctx) => {
         if (talks.get(k) !== pending) return;
         talks.set(k, value);
         if (!talkOpen.has(k)) return;
-        for (const currentBox of page.querySelectorAll(".sess-talk")) {
+        for (const currentBox of document.querySelectorAll(".sess-talk")) {
           if (currentBox.dataset.talk === k) drawTalk(currentBox, s, sub);
         }
       };
@@ -1434,11 +1414,78 @@ magpie.plugin("sessions", (ctx) => {
         said = p.model || "";
         fresh = false;
       } else if (p.role === "user") fresh = true;
-      out.push(ledSaid(p, model));
+      const said1 = ledSaid(p, model);
+      if (p.role === "user" && (!p.kind || p.kind === "text")) said1.dataset.turn = "1";
+      out.push(said1);
     }
     if (got.tr?.cut) out.push(el("p", "cx-none", t("There was more than is shown here")));
     out.push(el("p", "cx-src", t(got.tr?.source === "gateway" ? "Recorded gateway traffic only; earlier, expired or uncaptured content may be missing" : "Read from the agent's session file; magpie keeps no copy")));
     box.replaceChildren(...out);
+    box.dispatchEvent(new Event("talkdrawn"));
+  }
+
+  // talkSheet shows a session's conversation (or a subagent's, sa) in a
+  // sheet of its own, long as it may be, with the turns to jump between and
+  // the top and bottom in its head (Wing8Aqua on X: the inline list was too
+  // long to get around). A turn is what the user said; the sheet scrolls
+  // to it, with no animation, as a key pressed many times would.
+  const NAV = { top: "M4 3.5h8M8 13V6.5M5 9 8 6l3 3", prev: "M4.5 10 8 6.5l3.5 3.5", next: "M4.5 6 8 9.5 11.5 6", bottom: "M4 12.5h8M8 3v6.5M5 7 8 10l3-3" };
+  function talkSheet(s, sa) {
+    const k = s.agent + "/" + s.id + (sa ? "/" + sa.id : "");
+    talkOpen.add(k);
+    const ed = el("div", "editor sess-sheet wide");
+    const head = el("div", "ehead");
+    const nav = (name, label) => {
+      const b = el("button", "sess-nav");
+      b.type = "button";
+      b.dataset.nav = name;
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      b.append(svg(NAV[name], 14, 1.6));
+      return b;
+    };
+    const top = nav("top", t("Top")), prev = nav("prev", t("Previous turn")), next = nav("next", t("Next turn")), bottom = nav("bottom", t("Bottom"));
+    const count = el("span", "sess-turns");
+    head.append(icon(agentOf(s.agent).icon), el("b", "", (sa ? sa.title || sa.kind || sa.id : s.title || s.id)), el("span", "grow"), count, top, prev, next, bottom);
+    const box = el("div", "sess-talk");
+    box.dataset.talk = k;
+    const bar = el("div", "bar");
+    const close = el("button", "text primary", t("Close"));
+    close.type = "button";
+    close.onclick = (e) => { e.stopPropagation(); closeConfirmAsk(); };
+    bar.append(el("span", "grow"), close);
+    ed.append(head, box, bar);
+    confirmAsk = ed;
+    openModal(ed);
+    $("#modal").classList.add("lib");
+    const body = ed.querySelector(":scope > .ebody");
+    const turns = () => [...box.querySelectorAll("[data-turn]")];
+    const at = (n) => n.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+    const SLACK = 8;
+    const sync = () => {
+      const ts = turns(), y = body.scrollTop;
+      const tops = ts.map(at);
+      const atEnd = y + body.clientHeight >= body.scrollHeight - 1;
+      const here = ts.length ? (atEnd ? ts.length : Math.max(1, tops.filter((x) => x <= y + SLACK).length)) : 0;
+      count.hidden = !ts.length;
+      count.textContent = here + " / " + ts.length;
+      prev.disabled = !tops.some((x) => x < y - SLACK);
+      next.disabled = here >= ts.length;
+      top.disabled = y <= 0;
+      bottom.disabled = atEnd;
+    };
+    const go = (y) => { body.scrollTo({ top: y, behavior: "instant" }); sync(); };
+    top.onclick = () => go(0);
+    bottom.onclick = () => go(body.scrollHeight);
+    prev.onclick = () => { const y = body.scrollTop - SLACK, c = turns().map(at).filter((x) => x < y); if (c.length) go(c[c.length - 1]); };
+    next.onclick = () => { const tops = turns().map(at), y = body.scrollTop + SLACK, c = tops[Math.max(1, tops.filter((x) => x <= y).length)]; if (c !== undefined) go(c); };
+    let queued = 0;
+    body.addEventListener("scroll", () => { if (!queued) queued = requestAnimationFrame(() => { queued = 0; sync(); }); });
+    box.addEventListener("talkdrawn", sync);
+    box.again = () => drawTalk(box, s, sa ? sa.id : "");
+    box.again();
+    sync();
+    body.focus({ preventScroll: true });
   }
 
   function askRelocate(from, wsl) {
@@ -1528,7 +1575,8 @@ magpie.plugin("sessions", (ctx) => {
     if (list.length > 5) names.append(el("li", "more", t("+{n} more", { n: list.length - 5 })));
     ed.append(names);
     // a gateway session has no files of its agent's here: say what goes
-    if (list.some((s) => !s.gateway)) ed.append(el("p", "lib-confirm", t("Their files are moved to magpie's trash ({dir}), not erased: Trash puts them back. A session written to in the last minute is left alone, as {agent} may still be running it.", { dir: data.trashDir, agent: a.name })));
+    if (list.some((s) => !s.gateway && !s.forget)) ed.append(el("p", "lib-confirm", t("Their files are moved to magpie's trash ({dir}), not erased: Trash puts them back. A session written to in the last minute is left alone, as {agent} may still be running it.", { dir: data.trashDir, agent: a.name })));
+    if (list.some((s) => s.forget)) ed.append(el("p", "lib-confirm", t("{agent} isn't installed here. These sessions leave this list; its own files are not touched, and Trash puts them back.", { agent: a.name })));
     if (list.some((s) => s.gateway)) ed.append(el("p", "lib-confirm sm-gw-confirm", t("A session seen only through the gateway leaves this list, and any conversation magpie recorded of it is moved to magpie's trash ({dir}): Trash puts it back. {agent}'s own files elsewhere are not touched, and Usage keeps what it spent. One with a request in the last minute is left alone.", { dir: data.trashDir, agent: a.name })));
     const bar = el("div", "bar");
     const go = el("button", "text primary danger-fill", t("Delete"));
@@ -1641,8 +1689,8 @@ magpie.plugin("sessions", (ctx) => {
         r.append(icon(x.icon));
         const who = el("div", "who");
         who.append(el("div", "name", x.title || x.id));
-        who.append(el("div", "sub", [x.name, x.gateway ? t("Seen through the gateway") : x.cwd ? baseName(x.cwd) : "", t("deleted {when}", { when: ago(x.deleted) }),
-          x.gateway ? (x.size ? t("{size} recorded", { size: fmtBytes(x.size) }) : "") : fmtBytes(x.size)].filter(Boolean).join(" · ")));
+        who.append(el("div", "sub", [x.name, x.forgot ? t("Taken off the list") : x.gateway ? t("Seen through the gateway") : x.cwd ? baseName(x.cwd) : "", t("deleted {when}", { when: ago(x.deleted) }),
+          x.forgot ? "" : x.gateway ? (x.size ? t("{size} recorded", { size: fmtBytes(x.size) }) : "") : fmtBytes(x.size)].filter(Boolean).join(" · ")));
         who.title = (x.items || []).map((i) => i.from).join("\n");
         r.append(who);
         const b = el("button", "sess-resume sm-restore");
@@ -1812,16 +1860,19 @@ magpie.plugin("sessions", (ctx) => {
   async function speedTick() {
     if (!speedsShown()) { clearInterval(speedT); speedT = 0; return; }
     if (speedBusy) return;
+    if (speedSkips > 0) { speedSkips--; return; }
     speedBusy = true;
     try {
       const list = await api("speeds");
       speeds = new Map((Array.isArray(list) ? list : []).map((sp) => [sp.agent + "|" + sp.session, sp]));
     } catch { return; } finally { speedBusy = false; }
+    if (!speeds.size) speedSkips = speedRestTicks - 1;
     page?.querySelectorAll(".sm-speed").forEach(fillSpeed);
     speedPop?.draw();
   }
   function speedsOn() {
     if (speedT || !speedsShown()) return;
+    speedSkips = 0;
     speedT = setInterval(speedTick, 1000);
     speedTick();
   }
