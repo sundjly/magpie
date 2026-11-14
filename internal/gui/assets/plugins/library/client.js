@@ -677,6 +677,19 @@ magpie.plugin("library", (ctx) => {
   // agent written that isn't one of them had it taken out (#332).
   function report(res, done, given) {
     if (!res) return;
+    // subagents imported from a repository (subagent_import.go)
+    const sa = res.subagents;
+    if (sa) {
+      const n = sa.added?.length || 0, parts = [];
+      if (n) parts.push(n === 1 ? t("1 subagent imported") : t("{count} subagents imported", { count: n }));
+      if (sa.updated?.length) parts.push(t("updated: {names}", { names: sa.updated.join(", ") }));
+      if (sa.had?.length) parts.push(t("already in the library: {names}", { names: sa.had.join(", ") }));
+      if (sa.kept?.length) parts.push(t("changed here, left as they are: {names}", { names: sa.kept.join(", ") }));
+      const warn = res.problems?.length;
+      if (warn) { const p = res.problems[0]; parts.push(t("{agent}: {error}", { agent: tilde(nameOf(p.agent)), error: p.error })); }
+      status(parts.join(" · "), warn ? "warn" : "ok", warn ? 10000 : 6000);
+      return;
+    }
     // an update that found its source without the skill: said so, not
     // as done or failed (スライム on Discord)
     if (res.gone?.length) {
@@ -1870,11 +1883,14 @@ magpie.plugin("library", (ctx) => {
   let bili = null;          // /api/library/bili
   const biliBusy = new Set(); // agents being switched
   let biliLoading = false, biliInstalling = false, biliInstallErr = "";
+  // billion-context.json's settings the tab changes, with magpie's models
+  // to pick the summary model from (/api/library/bili/settings)
+  let biliSet = null, biliSetBusy = false;
   async function loadBili() {
     if (biliLoading) return;
     biliLoading = true;
     try {
-      bili = await api("library/bili");
+      [bili, biliSet] = await Promise.all([api("library/bili"), api("library/bili/settings").catch(() => null)]);
     } catch (e) {
       status(e.message, "err");
     }
@@ -1933,6 +1949,109 @@ magpie.plugin("library", (ctx) => {
     }
     if (!rows.length) list.append(el("div", "lib-none", t("None of your agents can use billion-context with magpie: Pi, omp, OpenCode, Claude Code, Hermes, DeepSeek Harness or Zed.")));
     body.append(list);
+    if (bili.path && biliSet?.path) biliSettings(body);
+  }
+  // billion-context.json's settings, as billion-context reads them: the
+  // ones changed often in front, its compression philosophy under
+  // Advanced. A change is written into the file (keeping what else it
+  // has) and the running billion-context reads it again (bili_config.go).
+  function biliSettings(body) {
+    const s = biliSet;
+    const rh = el("div", "row-head");
+    rh.append(el("span", "label", t("Settings")), el("span", "grow"), pathLink(s.path));
+    body.append(rh);
+    const list = el("div", "list lib-list lib-bili-set");
+    if (s.bad) {
+      list.append(el("div", "lib-none lib-rtk-err", t("billion-context.json can't be read, so magpie leaves it alone. Fix it or take it out to change these here.")));
+      body.append(list);
+      return;
+    }
+    const row = (name, ...end) => {
+      const r = el("div", "row lib-row");
+      const who = el("div", "who");
+      who.append(el("div", "name", name));
+      r.append(who, el("span", "grow"), ...end);
+      list.append(r);
+      return r;
+    };
+    const models = biliSet.models || [];
+    const target = s.targets[0] || "";
+    const ours = target.startsWith("magpie/") ? target.slice(7) : "";
+    const named = ours ? (models.find((m) => m.id === ours)?.name || ours) : target;
+    const pick = menuButton(named || t("Choose a model"), "lib-bili-model", () => openProtoMenu(pick, [
+      ...models.map((m) => ({ v: "m\n" + m.id, name: m.name || m.id, note: m.providerName || "", literalName: true })),
+      ...s.recipes.map((r) => ({ v: "r\n" + r, name: r, note: "billion-context.json", literalName: true }))],
+    ours ? "m\n" + ours : target ? "r\n" + target : "", (v) => {
+      const [k, id] = v.split("\n");
+      biliChange(k === "m" ? { model: id, summary: true } : { target: id, summary: true });
+    }, "Model", "", "left", false, models.length + s.recipes.length > 8 ? "Search models" : ""));
+    pick.disabled = biliSetBusy;
+    const sum = toggle(s.summary, t("Summarize with a fast model"), (v) => biliChange({ summary: v }));
+    sum.disabled = biliSetBusy || !target;
+    if (!target) sum.title = t("Choose a model first");
+    row(t("Summarize with a fast model"), pick, sum);
+    const nudge = toggle(s.nudge, t("Fold only when nudged"), (v) => biliChange({ nudge: v }));
+    nudge.disabled = biliSetBusy;
+    row(t("Fold only when nudged"), nudge);
+    const num = el("input", "lib-bili-growth");
+    num.type = "number";
+    num.min = "1000";
+    num.step = "1000";
+    num.inputMode = "numeric";
+    num.placeholder = "50000";
+    num.value = s.growth ? String(s.growth) : "";
+    num.disabled = biliSetBusy;
+    num.setAttribute("aria-label", t("Nudge every"));
+    const putGrowth = () => {
+      const v = num.value.trim() === "" ? 0 : Math.round(+num.value);
+      if (v !== (s.growth || 0)) biliChange({ growth: v });
+    };
+    num.onchange = putGrowth;
+    num.onkeydown = (e) => { if (e.key === "Enter") num.blur(); };
+    row(t("Nudge every"), num, el("span", "note", t("tokens")));
+    body.append(list);
+
+    const more = el("details", "lib-more lib-bili-more");
+    more.append(el("summary", "", t("Advanced")));
+    const ph = el("div", "lib-bili-phil");
+    ph.append(el("div", "name", t("Compression philosophy")));
+    const ta = el("textarea", "lib-text small");
+    // what's typed outlives a redraw until it is saved
+    ta.value = biliPhil ?? (s.philosophy || "");
+    ta.oninput = () => { biliPhil = ta.value; };
+    ta.placeholder = t("billion-context's own");
+    ta.setAttribute("aria-label", t("Compression philosophy"));
+    ta.disabled = biliSetBusy;
+    ph.append(ta, el("p", "lib-rtk-note", t("Replaces billion-context's guidance on what a fold keeps. Setting it also tells billion-context you accept the risk of changing its prompts.")));
+    const acts = el("div", "lib-acts");
+    const save = button(t("Save"), "action", () => ta.value.trim() !== (s.philosophy || "") && biliChange({ philosophy: ta.value }));
+    save.disabled = biliSetBusy;
+    acts.append(save);
+    ph.append(acts);
+    more.append(ph);
+    // open as it was across redraws
+    more.open = biliMoreOpen;
+    more.ontoggle = () => { biliMoreOpen = more.open; };
+    body.append(more);
+    autosize(ta, 72);
+  }
+  let biliMoreOpen = false, biliPhil = null;
+  async function biliChange(c) {
+    biliSetBusy = true;
+    render();
+    try {
+      biliSet = await api("library/bili/settings", c);
+      if ("philosophy" in c) biliPhil = null;
+      status(biliSet.reloaded
+        ? t("Saved — the running billion-context uses it now")
+        : biliSet.running
+          ? t("Saved — billion-context didn't reload it; restart the agent to use it")
+          : t("Saved — billion-context uses it when it next starts"), "ok", 6000);
+    } catch (e) {
+      status(e.message, "err", 8000);
+    }
+    biliSetBusy = false;
+    render();
   }
   // What billion-context saved, in its own count: what its running proxy
   // says at /__bili/overview (its dashboard's net savings), over every
@@ -2135,7 +2254,11 @@ magpie.plugin("library", (ctx) => {
       try { localStorage.setItem("magpie.rtkRange", String(r)); } catch {}
       chart.replaceWith(rtkChart(days));
     });
-    head.append(el("span", "label", t(step === 7 ? "Saved by week" : "Saved by day")), seg, el("span", "grow"), el("span", "peak", tokens(peak)));
+    // the bars' scale, the busiest day (week) in the range, said as that:
+    // a bare number there read as RTK's total, one that stopped growing
+    // once no day passed the old busiest (jasonchia58 on X); the Usage page's is #6517
+    head.append(el("span", "label", t(step === 7 ? "Saved by week" : "Saved by day")), seg, el("span", "grow"));
+    if (sum.input) head.append(el("span", "peak", t(step === 7 ? "peak week {n}" : "peak day {n}", { n: tokens(peak) })));
     const bars = el("div", "bars"), labels = el("div", "labels");
     const k = buckets.length;
     const every = k <= 8 ? 1 : k <= 31 ? Math.ceil(k / 6) : Math.ceil(k / 5);
@@ -3560,10 +3683,10 @@ magpie.plugin("library", (ctx) => {
     try {
       const st = await api("library/mcp-signin", { name });
       if (mcpSigning?.name !== name || mcpSigning.id) return; // canceled
-      if (web && st.url) api("open", { url: st.url }).catch(() => {});
+      if (web && st.url && !st.linkOnly) api("open", { url: st.url }).catch(() => {});
       mcpSigning = { ...st, name };
       signMoved(name);
-      if (st.openError) editServer(s);
+      if (st.openError || st.linkOnly) editServer(s);
       followSignIn(st.id, name);
     } catch (e) {
       if (mcpSigning?.name !== name) return;
@@ -3623,15 +3746,20 @@ magpie.plugin("library", (ctx) => {
       }
       box.append(line);
       // the browser didn't start (#2043): the page to open by hand, rather
-      // than waiting on one that never opened until the sign-in times out
-      if (sg?.state === "waiting" && sg.openError && sg.url) {
-        box.append(el("div", "lib-signin-err", t("magpie couldn't open your browser: {error}. Open the sign-in link below in a browser yourself.", { error: sg.openError })));
+      // than waiting on one that never opened until the sign-in times out;
+      // or the user keeps sign-in pages to a browser of their own
+      // (settings.SignInLinkOnly): the link to copy there, or open here
+      if (sg?.state === "waiting" && (sg.openError || sg.linkOnly) && sg.url) {
+        box.append(sg.linkOnly
+          ? el("div", "note", t("magpie didn't open the sign-in page, as set in Settings. Copy the link below into the browser you sign in with."))
+          : el("div", "lib-signin-err", t("magpie couldn't open your browser: {error}. Open the sign-in link below in a browser yourself.", { error: sg.openError })));
         const link = el("div", "lib-signin-link");
         const u = el("code", "", sg.url);
         u.title = sg.url;
         const cp = copyBtn(sg.url, t("Sign-in link"));
         cp.title = t("Copy link");
         link.append(u, cp);
+        if (sg.linkOnly) link.append(button(t("Open in browser"), "", () => browse(sg.url)));
         box.append(link);
       }
       if (sg?.state === "failed") box.append(el("div", "lib-signin-err", sg.error));
@@ -3661,7 +3789,7 @@ magpie.plugin("library", (ctx) => {
           mcpSigning = { name, state: "starting" };
         }
         const st = await api("library/mcp-signin", typeof label === "string" ? { name, add: true, label } : { name });
-        if (web && st.url) api("open", { url: st.url }).catch(() => {});
+        if (web && st.url && !st.linkOnly) api("open", { url: st.url }).catch(() => {});
         mcpSigning = { ...st, name };
         draw();
         followSignIn(st.id, name);
@@ -4106,7 +4234,23 @@ magpie.plugin("library", (ctx) => {
       const g = el("div", "lib-grid");
       if (d.transport === "stdio") {
         const line = lineBox([d.command, ...(d.args || [])].filter((x, i) => i > 0 || x).map(quote).join(" "), "npx -y @modelcontextprotocol/server-github", (v) => { const w = words(v); d.command = w[0] || ""; d.args = w.slice(1); });
-        g.append(...field(t("Command"), line, t("The command and its arguments, as you'd type them")));
+        // a synced server can run its own command here (#3836, #6426;
+        // jinpwng on X: one server on a Mac and in WSL, each with its own
+        // path). Its name, agents and note stay the one server; d.shared
+        // is what the other computers run, the line this computer's
+        const cmdBox = el("div", "lib-cmdbox");
+        cmdBox.append(line);
+        const synced = d.shared ? [d.shared.command, ...(d.shared.args || [])].map(quote).join(" ") : "";
+        if (s && s.transport === "stdio" && !d.local && !s.plugin) {
+          cmdBox.append(d.shared
+            ? button(t("Use the synced command"), "lib-addpair", () => { Object.assign(d, { command: d.shared.command, args: [...(d.shared.args || [])], env: { ...(d.shared.env || {}) } }); d.shared = null; draw(); })
+            : button(t("Use another command on this computer"), "lib-addpair", () => {
+              d.shared = { command: s.shared?.command || s.command, args: [...((s.shared || s).args || [])], env: { ...((s.shared || s).env || {}) } };
+              draw();
+              slot.querySelector(".lib-cmd")?.focus();
+            }));
+        }
+        g.append(...field(t("Command"), cmdBox, d.shared ? t("This computer's own, with its environment below. Your other computers run {cmd}", { cmd: synced }) : t("The command and its arguments, as you'd type them")));
         g.append(...field(t("Environment"), pairs(d.env, "GITHUB_TOKEN", t("value"), (v) => { d.env = v; drawAgents(); }), refHint()));
       } else {
         const url = field2(d.url, "https://example.com/mcp", (v) => { d.url = v.trim(); signBox?.redraw(); });
@@ -4158,7 +4302,7 @@ magpie.plugin("library", (ctx) => {
     // a sign-in's to be of it
     const send = async () => {
       const body = { old: s ? s.name : "", server: { name: d.name, transport: d.transport, agents: d.agents, startupTimeout: d.startupTimeout || 0, local: !!d.local, hub: d.hub || "", note: d.note || "" } };
-      if (d.transport === "stdio") Object.assign(body.server, { command: d.command, args: d.args, env: d.env });
+      if (d.transport === "stdio") Object.assign(body.server, { command: d.command, args: d.args, env: d.env, shared: d.local ? null : d.shared || null });
       else Object.assign(body.server, { url: d.url, headers: d.headers, oauth: d.transport === "http" && d.oauth?.clientId ? d.oauth : null });
       take(await api("library/servers/save", body));
       const was = s;
@@ -4636,6 +4780,7 @@ magpie.plugin("library", (ctx) => {
     const all = subagentAgents();
     const subs = lib.subagents || [];
     pickingFor("subagents", []);
+    body.append(subagentFind());
     if (!subs.length) {
       body.append(empty(t("No subagents in the library yet"), t("Add one, and pick the agents that can hand it a task."), button(t("＋ Add a subagent"), "action", () => editSubagent(null))));
     } else {
@@ -4660,6 +4805,119 @@ magpie.plugin("library", (ctx) => {
     const skip = all.filter((a) => subagentAgentOf(a.id).no);
     if (skip.length) body.append(el("p", "lib-aside lib-subagents-no", t("magpie can't give subagents to {agents} yet: their chips are greyed, and say why.", { agents: skip.map((a) => a.name).join(", ") })));
     if (!agentless() && (subs.length || lib.projects.length)) renderProjects(body, "subagents");
+  }
+
+  // subagents from a repository (CHENGJIAHEGOXIS on X): a link to one,
+  // a folder or a file in one, or a folder here; each Markdown file with
+  // a name and a description is one (library/subagent_import.go)
+  let saProbe = null;    // { source, found, pick:Set, agents, filter } or { source, error }
+  let saProbing = false;
+  const saPickable = (x) => !x.state || x.state === "update";
+
+  function subagentFind() {
+    const card = el("div", "list lib-card lib-install lib-safind");
+    const line = el("div", "lib-find");
+    const inp = el("input");
+    inp.type = "text";
+    inp.dataset.lib = "sasource";
+    inp.placeholder = t("owner/repo, a GitHub or GitLab link, any git repository's address, or a folder on this computer");
+    inp.spellcheck = false;
+    inp.autocomplete = "off";
+    inp.value = saProbe?.source || "";
+    const go = button(saProbing ? t("Looking…") : t("Find subagents"), "action", () => find());
+    go.disabled = saProbing;
+    if (saProbing) go.classList.add("busy");
+    inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") find(); else if (e.key === "Escape" && saProbe) { saProbe = null; render(); } };
+    line.append(glyph(GLYPH.search, "lib-mini"), inp, go);
+    card.append(line);
+    async function find() {
+      const src = inp.value.trim();
+      if (!src || saProbing) return;
+      saProbing = true;
+      saProbe = { source: src };
+      render();
+      try {
+        const f = await api("library/subagents/probe", { source: src });
+        const fresh = f.candidates.filter(saPickable);
+        saProbe = { source: src, found: f, pick: new Set((fresh.length <= 3 ? fresh : []).map((c) => c.path)), agents: subagentAgents().filter((a) => !subagentBlocked(a)).map((a) => a.id), filter: "" };
+      } catch (e) {
+        saProbe = { source: src, error: e.message };
+      }
+      saProbing = false;
+      render();
+    }
+    if (saProbe?.error) card.append(el("div", "lib-err", saProbe.error));
+    if (saProbe?.found) card.append(subagentPicks(saProbe));
+    return card;
+  }
+
+  function subagentPicks(p) {
+    const box = el("div", "lib-probe");
+    const c = p.found.candidates;
+    const left = (p.found.left || []).map((x) => el("div", "lib-none lib-left", t("{path} left out: {error}", { path: x.path, error: x.error })));
+    const head = el("div", "lib-probehead");
+    const src = p.found.kind === "github" ? "github.com/" + p.found.source.replace(/^https?:\/\/(www\.)?github\.com\//, "")
+      : p.found.kind === "git" ? p.found.source.replace(/^https:\/\//, "") : tilde(p.found.source);
+    head.append(el("span", "note", c.length === 1 ? t("1 subagent in {src}", { src }) : t("{count} subagents in {src}", { count: c.length, src })));
+    head.append(el("span", "grow"));
+    const fresh = c.filter(saPickable);
+    if (fresh.length > 1) {
+      const allOn = fresh.every((x) => p.pick.has(x.path));
+      head.append(button(allOn ? t("Select none") : t("Select all"), "", () => { for (const x of fresh) allOn ? p.pick.delete(x.path) : p.pick.add(x.path); render(); }));
+    }
+    box.append(head);
+    if (c.length > 8) {
+      const f = el("input", "lib-filter");
+      f.type = "text";
+      f.dataset.lib = "safilter";
+      f.placeholder = t("Filter…");
+      f.value = p.filter;
+      f.oninput = () => { p.filter = f.value; drawList(); };
+      f.onkeydown = (e) => e.stopPropagation();
+      box.append(f);
+    }
+    const list = el("div", "lib-picks");
+    const drawList = () => {
+      list.replaceChildren();
+      const q = p.filter.toLowerCase();
+      for (const x of c) {
+        if (q && !(x.name + " " + x.description + " " + x.path).toLowerCase().includes(q)) continue;
+        const r = el("label", "lib-pick lib-sapick" + (saPickable(x) ? "" : " dim"));
+        const cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = p.pick.has(x.path);
+        cb.disabled = !saPickable(x);
+        cb.onchange = () => { if (cb.checked) p.pick.add(x.path); else p.pick.delete(x.path); syncGo(); };
+        const w = el("span", "who");
+        w.append(el("span", "name mono", x.as || x.name), el("span", "sub", x.description));
+        r.append(cb, w);
+        if (x.state === "have") r.append(tag(t("in the library"), ""));
+        else if (x.state === "update") r.append(tag(t("Changed upstream"), "lib-as", t("Importing it again updates its description and prompt, and keeps its agents.")));
+        else if (x.state === "edited") r.append(tag(t("Changed here"), "lib-as", t("You changed it here, so importing it again leaves it as it is.")));
+        else if (x.as) r.append(tag(t("adds as {name}", { name: x.as }), "lib-as", t("The library has another subagent called {name}. This one goes in beside it as {as}.", { name: x.name, as: x.as })));
+        list.append(r);
+      }
+    };
+    drawList();
+    box.append(list, ...left);
+    if (!c.length) return box;
+    const foot = el("div", "lib-probefoot");
+    const agentsBox = el("div");
+    const drawAgents = () => agentsBox.replaceChildren(agentChips(subagentAgents(), p.agents, (n) => { p.agents = n; drawAgents(); }, { names: false, all: true, blocked: subagentBlocked }));
+    drawAgents();
+    foot.append(el("span", "note", t("for")), agentsBox, el("span", "grow"));
+    foot.append(button(t("Cancel"), "", () => { saProbe = null; render(); }));
+    const go = button("", "primary", async () => {
+      go.disabled = true;
+      go.textContent = t("Importing…");
+      if (await change("subagents/import", { source: p.source, paths: [...p.pick], agents: p.agents.filter((id) => !subagentBlocked(agentOf(id) || { id })) })) { saProbe = null; render(); }
+      else { go.disabled = false; syncGo(); }
+    });
+    const syncGo = () => { const n = p.pick.size; go.textContent = n === 1 ? t("Import 1 subagent") : t("Import {count} subagents", { count: n }); go.disabled = !n; };
+    syncGo();
+    foot.append(go);
+    box.append(foot);
+    return box;
   }
 
   function subagentRow(s, all) {
@@ -5527,6 +5785,11 @@ magpie.plugin("library", (ctx) => {
       head.append(el("span", "grow"), groupChips(live, all, null));
     }
     head.title = folded ? t("Show its skills") : t("Hide its skills");
+    // a click draws it anew, and the first part's only neighbour above is
+    // the list's empty pad: the page held the next part's heading, pushed
+    // down by the rows opened, and scrolled the clicked one away
+    // (jinpwng on X). Held is its list instead, whose top doesn't move.
+    head.dataset.unrolls = "";
     head.onclick = () => {
       if (filtering) { if (folded) unfiltered.delete(fk); else unfiltered.add(fk); }
       else { folds[fk] = !folded; saveFolds(); }
