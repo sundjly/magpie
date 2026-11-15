@@ -10,7 +10,7 @@ meet it.
 ## Which Claude Code runs
 
 `claudeBinary` (and the sign-in's `claudeExecutable`) take
-`claudecode.Find`: the machine's own `claude` (`proc.FindTool`), else the
+`claudecode.Find`: the machine's own `claude` (`claudecode.Own`), else the
 one `magpie claude-code install` downloaded into
 `<cache>/claude-code/<version>/` (`internal/claudecode`), else, on Windows,
 one in WSL. The download is Anthropic's native build from
@@ -31,6 +31,24 @@ magpie downloaded none, when the machine has its own `claude`, or when
 `DISABLE_AUTOUPDATER` is set for magpie (alextjy on Discord: a container's
 download stayed at its first version across image updates). A failed look
 keeps the download as it is and is logged.
+
+When the machine has more than one `claude` (`proc.FindTools`: every
+folder of PATH, then where installers put it), `claudecode.Own` runs the
+newest: an old npm install first on PATH and the one `claude update`
+updated after it (zi_xiang5806 on X) ran 2.1.38, which has no
+`auth login --claudeai`. The first is passed over only for one whose
+version is known and newer; a version that can't be read is unknown, not
+old. Each version is first read where it is installed, running nothing
+(`installedVersion`: npm's package.json, the native installer's
+`versions/<version>`, Homebrew's `Caskroom/claude-code/<version>`). Only
+when one is known that way is another asked with `--version`
+(`VersionOf`, kept per file until it changes, an unreadable one for a
+minute); with none known, or one `claude`, nothing is run, so a script
+named `claude` (a test's fake) is never run for its version. The
+Agents page still shows the first on PATH, the one a terminal runs. A
+sign-in whose Claude Code says "unknown option" or "unknown command" says
+it is too old, with its version and path, and how to update it
+(`claudeTooOld`).
 
 A run is started with `--dangerously-skip-permissions` (`claudeCLIArgs`):
 its only tools are magpie's MCP ones, answered by the client, and
@@ -1586,7 +1604,14 @@ It knows four ways of naming it:
 - Claude Code: "Primary working directory: X";
 - Codex: `<cwd>X</cwd>`;
 - OpenCode: "Working directory: X";
-- pi: "Current working directory: X".
+- pi: "Current working directory: X", and from pi 1.x a `<cwd>` section
+  with the folder on a line of its own (`<cwd>\nX\n</cwd>`).
+
+The path's `&`, `<` and `>` may come as entities (Codex, Claude Code) and
+are read as the characters. A `<cwd>` read only on one line missed pi
+1.x's: its runs started in magpie's shared folder under the temp folder,
+and its model was told both folders (fysly on X), so `clientWorkDir` reads
+`<cwd>` as the folder rules' `workDirIn` does.
 
 The first text counts, not the last, so a conversation keeps one folder.
 Claude Code says a move (`cd`) as a later "# Environment update" message,
@@ -1668,6 +1693,25 @@ swept: only magpie's own folder is (`sweepSessions`). A run's session is
 removed there by its id, when it ends or is discarded (`removeSession`).
 A session that a stopped gateway left there, and its temp files, stay
 there as the user's own sessions do; a sweep can't tell them apart.
+
+Every session a run saves is named by `bridgesid.New`: a new run's
+(`--session-id`, in `-p` and in the interactive mode, whose helper keeps
+the id it is given), a replayed transcript's (`replaySession`) and a
+branch's copy (`cutSession`). The id is a version 4 UUID whose last six
+bytes are a keyed hash of its first ten, the key a random file of this
+computer's (`<config>/claude-bridge-session-key`), so to Anthropic, which
+Claude Code tells the session id, it is as random as any. The
+local-session readers (`listCCFiles` in `internal/sessions`, through
+`bridgesid.Is`) leave such a session and its sub-agents' files out: read
+as a session of the user's Claude Code, each call the gateway counted
+under the agent that asked was listed and counted again as "Claude Code ·
+Local session", in the request log, the usage ledger, cost totals and
+the Sessions page (iwinux on X). A session saved before 11-14 has a plain
+random id and is still read until it is removed (when its run ends, or
+by the sweep); a stopped gateway's leftover in a caller's folder stays
+until the user removes it. `TestClaudeRunSessionsAreTheBridges`,
+`TestClaudeCutSessionIsTheBridges` and `TestBridgeSessionsAreNotLocal`
+hold it.
 
 ## Files a run leaves
 
