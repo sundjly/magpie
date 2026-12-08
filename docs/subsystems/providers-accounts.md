@@ -232,16 +232,19 @@ A `remote-magpie` provider derives Chat, Responses, Messages and System One
 bases from one address (`remoteMagpieEndpoints` in
 [`remote_magpie.go`](../../internal/provider/remote_magpie.go)). Its model
 list requests images, videos and decisions with `X-Magpie-Drawers`,
-`X-Magpie-Videomakers` and `X-Magpie-Deciders`. The gateway includes these
-only when asked, with `kind` of `image`, `video` or `decision`. An image
+`X-Magpie-Videomakers` and `X-Magpie-Deciders`, and embedding, rerank,
+speech and transcription models with `X-Magpie-Serving`. The gateway
+includes these only when asked, with `kind` of `image`, `video`,
+`decision`, `embedding`, `rerank`, `speech` or `transcription`. An image
 or video row its own Automatic never picks (a WorkBuddy plan's, each image
 or video its credits) says `magpie_picked_only`, kept as
 `catalog.Model.PickedOnly` and passed on down a chain of magpies, so the
 other magpie's `AutoDrawer` and `AutoVideomaker` don't pick it either; it
 draws there when picked in Settings › Models › Images or named
 (hxy920830 on X, `TestRemoteMagpieDrawsWithWorkBuddy`). Any other
-client asks for image, video, embedding and rerank models with `?kind=`
-(`chat`, `image`, `video`, `embedding`, `rerank`, comma separated, or
+client asks for image, video, embedding, rerank, speech and
+transcription models with `?kind=` (`chat`, `image`, `video`,
+`embedding`, `rerank`, `speech`, `transcription`, comma separated, or
 `all`; `listKinds` in
 [`gateway.go`](../../internal/gateway/gateway.go)); without it the list is
 chat models alone, so no agent's chat picker offers an image or video
@@ -250,10 +253,17 @@ model, and an unknown kind is a 400 (axelburks on Discord;
 `retrievalObjects`: every on provider's `RetrievalModels` (its fetched
 list's `Serves` models and its preset's), as `provider/model`, with
 `supported_endpoint_types` `embeddings` or `jina-rerank`, less disabled
-models and those a held key can't reach. Cherry Studio, which can't ask,
-gets every kind; a remote magpie asks by its headers, not `?kind=`, so
-its list is unchanged (@rfiacne on X;
-`TestAddedProvidersRetrievalModelsListed`). A provider's editor lists the
+models and those a held key can't reach; speech and transcription
+entries are the same for each provider's `AudioModels` of that kind
+(`servedModels`), with no `supported_endpoint_types`. Cherry Studio,
+which can't ask, gets every kind but speech and transcription
+(@rfiacne on X; `TestAddedProvidersRetrievalModelsListed`). A remote
+magpie asks for all four by `X-Magpie-Serving` (`provider.ServingHeader`),
+and its list keeps each such row's `kind` as the model's `Serves`
+(`catalog/live.go`), so they are in its Settings › Models › Speech lists
+and its embedding and rerank routes, never among its chat models (Hank
+on Discord: image and video models came across, TTS and ASR didn't;
+`TestRemoteMagpieServesItsAudioAndRetrievalModels`). A provider's editor lists the
 same models read only, as Embedding models and Rerank models
 (`embedIds`/`rerankIds`, `retrievalRows` in app.js), and its models for
 `/v1/audio/transcriptions` and `/v1/audio/speech` as Speech to text and
@@ -384,6 +394,24 @@ and a `prompt_feedback.block_reason` with no answers is a 400 saying why
 decision list. `TestGoogleDecideWire`, `TestGoogleKeyDecides`,
 `TestGoogleSystemOne`, `TestGoogleDecisionsTakesImages`,
 `TestGoogleDecisionKeyLists`, `TestSystemOneAudio`.
+Google takes a question key of 1 to 64 of `[A-Za-z0-9_-]` and a choice's
+option id of 1 to 128 characters (512 UTF-8 bytes) with no leading or
+trailing space, control character or non-ASCII space, and turns a longer
+one away, failing the whole call; a Clef on Workers AI takes a question
+id of up to 100 of `[A-Za-z0-9_.-]`. Every decision call
+(`postDecideSent`, `AskSystemOne`) goes through `DecideAskNamed`, which
+renames for that vendor only what it would turn away: an option to its
+text's first 100 characters (at most 120 bytes) and "…", a number after
+where two meet, its whole text the description, before what the caller
+said of it; a question to a plain key. `DecideNames.Answer` puts the
+caller's names back in the answer's choice, probabilities and keys.
+Before, a routing group's intents written as paragraphs went as option
+ids and every turn's classifier call was Google's 400 "must have an id
+of at most 128 characters" (jwaitq on Discord). OpenAI, Vercel and Jev
+document no such limit, so their keys go as they are.
+`TestDecideNamesGoogleLongOptions`, `TestDecideNamesQuestionKeys`,
+`TestDecideNamesOptionsApart`, `TestDecideNamesKeepTakenKeys`,
+`TestGoogleClassifierLongIntents`.
 A routing rule's classifier set to an OpenAI API key's `gpt-6-luna`
 (`api.openai.com`; not Azure, a relay listing the id, a ChatGPT sign-in, a
 plugin, another magpie or a provider with a decision API of its own) is

@@ -33,6 +33,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
@@ -4900,10 +4902,17 @@ func streamEvent(ev []byte) (kind, status int, msg string) {
 	if name == "" && len(data) == 0 {
 		return eventLead, 0, "" // a comment, a keep-alive
 	}
+	return eventOf(name, data)
+}
+
+// eventOf is streamEvent of an event already read: its name, "" for
+// none, and its data.
+func eventOf(name string, data []byte) (kind, status int, msg string) {
 	var v struct {
 		Type     string          `json:"type"`
 		Error    json.RawMessage `json:"error"`
 		Message  json.RawMessage `json:"message"` // a Responses error's; an Anthropic start's is the message
+		Code     json.RawMessage `json:"code"`    // a Responses error event's own
 		Response struct {
 			Error             json.RawMessage `json:"error"`
 			Status            string          `json:"status"`
@@ -4946,6 +4955,13 @@ func streamEvent(ev []byte) (kind, status int, msg string) {
 		var m string
 		if json.Unmarshal(v.Message, &m) == nil && m != "" {
 			msg += " " + m
+		}
+		if c := ""; !carries(raw) && json.Unmarshal(v.Code, &c) == nil && c != "" {
+			// Responses' own error event says its code beside its
+			// message, {"type":"error","code":"server_is_overloaded",…}:
+			// read with only the message, an overload whose words don't
+			// say so failed as a 502 (#9421)
+			msg = c + " " + msg
 		}
 		if said := namedStatusOf(raw); said != 0 {
 			// the error names its own status, and it is the one it fails
@@ -5236,6 +5252,9 @@ var magpieRefusedLine = lazyre.New(`(?:^|\n)magpie: [^\n]* refused this request 
 // not the request at fault, as another 400 is: another account or model
 // may answer it (#248).
 func policyRefusal(raw []byte) (string, bool) {
+	if said, ok := nimScreened(raw); ok {
+		return refusedNote("content_safety") + " — " + said, true
+	}
 	var e struct {
 		Code    any    `json:"code"`
 		Type    string `json:"type"`
@@ -5289,6 +5308,40 @@ func policyRefusal(raw []byte) (string, bool) {
 		// group ended at it). Its member's words go on, without its line.
 		msg, _, _ = strings.Cut(msg, magpieSays)
 		return note(m[1])
+	}
+	return "", false
+}
+
+// nimScreenedWords are NVIDIA NIM's whole message when its content safety
+// screening turns the request's input away, with HTTP 422: "input
+// rejected by content safety screening" (till on Discord, a speed group's
+// thinkingmachines/finkling-2-small member). The input is refused, not the
+// key: another member's model may answer it.
+var nimScreenedWords = lazyre.New(`(?i)^input rejected by content safety screening\.?$`)
+
+// nimScreened is NVIDIA NIM's screening refusal (nimScreenedWords) and its
+// words, read from the error's own message only: NVIDIA's problem+json
+// detail ({"type":"about:blank","title":…,"status":422,"detail":…}, as its
+// gateway answers), FastAPI's detail, an OpenAI error object's message or
+// a bare error string. Only that message, whole: a 422 with other words,
+// or a body that quotes them elsewhere (an input echo, an answer), is not
+// one.
+func nimScreened(raw []byte) (string, bool) {
+	if !gjson.ValidBytes(raw) {
+		return "", false
+	}
+	v := gjson.ParseBytes(raw)
+	if !v.IsObject() {
+		return "", false
+	}
+	for _, k := range []string{"detail", "message", "error.message", "error"} {
+		m := v.Get(k)
+		if m.Type != gjson.String {
+			continue
+		}
+		if said := strings.TrimSpace(m.String()); nimScreenedWords.MatchString(said) {
+			return said, true
+		}
 	}
 	return "", false
 }

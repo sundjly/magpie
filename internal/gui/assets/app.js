@@ -4497,6 +4497,9 @@ async function load(again) {
     }
     state = next;
     load.done = true;
+    // gateway mode as this read finds it: an agent installed, or the last
+    // one gone, while the page is open
+    if (web && typeof state.gatewayMode === "boolean" && state.gatewayMode !== gatewayMode) setGatewayMode(state.gatewayMode);
     // the sidebar's gateway follows a port moved outside the page (#8856)
     self.sideGwMoved?.(state.gateway);
     // the library may have drawn itself before the saved language was known
@@ -17746,6 +17749,9 @@ function renderPanelQuota(lazy) {
   const parts = [], groups = new Map();
   for (const q of cards) {
     if (away.has(q.provider)) continue;
+    // an account turned off or paused isn't one to spend (off, 蛋仔 on
+    // Discord), unless its menu bar cell asked for it
+    if (q.off && trayCardID(q) !== panelPeek) continue;
     // a balance with windows (Command Code's credits beside its 5-hour and
     // weekly windows) is the windows' card; a balance alone, a figure
     if (q.balance && !q.windows?.length) {
