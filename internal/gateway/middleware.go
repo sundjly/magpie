@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/http"
@@ -23,6 +24,10 @@ import (
 // magpie's to read.
 func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) {
 	withGatewaySession(w, r)
+	// what came in, for the agent's request kept as it came: changed
+	// below (a hook, a middleware, a held conversation), it goes as
+	// changed (plugin_as_sent.go)
+	entering := body
 	// the agent's own turn, which the user's model for requests masking
 	// would change is for (maskRouteFor)
 	r = agentTurn(r)
@@ -38,19 +43,24 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, from provide
 	}
 	w, recorded := recordConversation(w, r, from, body)
 	defer recorded()
-	// a conversation going round one tool call is answered here, before
-	// anything of it is asked of a hook, a middleware or a provider
-	if s.stoppedToolLoop(w, r, from, body) {
+	// a conversation going round one tool call has the model told so, and
+	// is answered here when it goes on after that, before anything of it
+	// is asked of a hook, a middleware or a provider
+	body, stopped := s.toolLoopGuard(w, r, from, body)
+	if stopped {
 		return
 	}
 	w, body, hooked := gatewayHooks(w, r, from, body)
 	defer hooked()
 	agents := gwmw.AgentsWanted(middlewareWanted)
 	if len(agents) == 0 {
+		if !bytes.Equal(body, entering) {
+			r = dropAsSent(r)
+		}
 		s.serve(w, r, from, body)
 		return
 	}
-	info := gwmw.Info{Protocol: string(from), Model: modelOf(body), Stream: streamOf(body), Path: r.URL.Path, Agent: agentOf(r)}
+	info := gwmw.Info{Protocol: string(from), Model: modelOf(body), Stream: streamOf(body), Path: r.URL.Path, Agent: agentOf(r), Caller: pluginCaller(r.Context())}
 	var runs mwRuns
 	for _, a := range agents {
 		// the user's middleware runs before a route is begun: a wait
@@ -82,6 +92,10 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, from provide
 	if len(runs.tried) > 0 || len(runs.accounts) > 0 {
 		r = r.WithContext(context.WithValue(r.Context(), triedKey{}, runs))
 	}
+	if len(runs.tried) > 0 || !bytes.Equal(body, entering) {
+		// a middleware changes it on each try too (onProvider)
+		r = dropAsSent(r)
+	}
 	s.serve(w, r, from, body)
 }
 
@@ -104,7 +118,7 @@ func triedOn(ctx context.Context, p provider.Provider, model string, body []byte
 	if len(runs.tried) == 0 {
 		return body
 	}
-	to := gwmw.To{ID: p.ID, Name: p.Name, Account: accountAgent(p), Model: model}
+	to := gwmw.To{ID: p.ID, Name: p.Name, Account: accountAgent(p), Model: model, Origin: p.UpstreamOrigin()}
 	for _, t := range runs.tried {
 		body = t.Tried(body, to)
 	}
@@ -161,7 +175,7 @@ func gatewayHooks(w http.ResponseWriter, r *http.Request, from provider.Protocol
 	if !plugin.HasGateway() {
 		return w, body, func() {}
 	}
-	info := plugin.GatewayContext{Origin: gatewayOrigin(r), Protocol: string(from), Model: modelOf(body), Stream: streamOf(body), Path: r.URL.Path, Agent: agentOf(r), Session: sessionOf(r.Header), Kind: hookKind(r, agentOf(r))}
+	info := plugin.GatewayContext{Origin: gatewayOrigin(r), Protocol: string(from), Model: modelOf(body), Stream: streamOf(body), Path: r.URL.Path, Agent: agentOf(r), Session: sessionOf(r.Header), Kind: hookKind(r, agentOf(r)), Caller: pluginCaller(r.Context()), Key: hookKey(r)}
 	if req, err := parse(from, body); err == nil {
 		info.Cwd = workDir(req)
 		info.Query = gatewayQuery(req)
@@ -191,6 +205,16 @@ func gatewayQuery(req *Request) string {
 		}
 	}
 	return ""
+}
+
+// hookKey names the gateway key r authenticated with to the hooks: id and
+// name only, never the secret; nil when no key did.
+func hookKey(r *http.Request) *plugin.GatewayKey {
+	who := access.Caller(r.Context())
+	if who.KeyID == "" {
+		return nil
+	}
+	return &plugin.GatewayKey{ID: who.KeyID, Name: who.KeyName}
 }
 
 // gatewayOrigin exposes provenance, never credentials or peer addresses.

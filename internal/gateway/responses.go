@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -152,23 +153,30 @@ const toolSearch = "tool_search"
 // searchFound is what a model reads of a tool search's result: the tools it
 // may call now, by the names it is offered them under.
 func searchFound(tools []rTool) string {
+	names := foundNames(tools)
+	if len(names) == 0 {
+		return "No tools matched the search."
+	}
+	return "These tools are now available to call: " + strings.Join(names, ", ")
+}
+
+// foundNames are the names the tools a search found are offered under, a
+// namespace's flat (flatName), to say where they load (Part.Loads).
+func foundNames(tools []rTool) []string {
 	var names []string
 	for _, t := range tools {
 		switch t.Type {
-		case "function":
+		case "function", "custom":
 			names = append(names, t.Name)
 		case "namespace":
 			for _, nt := range t.Tools {
-				if nt.Type == "function" {
+				if nt.Type == "function" || nt.Type == "custom" {
 					names = append(names, flatName(t.Name, nt.Name))
 				}
 			}
 		}
 	}
-	if len(names) == 0 {
-		return "No tools matched the search."
-	}
-	return "These tools are now available to call: " + strings.Join(names, ", ")
+	return names
 }
 
 // flatName is the name a namespaced tool is offered to a model under,
@@ -367,7 +375,8 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 	}
 	var found []rTool // what Codex's tool searches found
 	var s string
-	if decodeJSON(q.Input, &s) == nil {
+	trimmedIn := trimJSON(q.Input)
+	if (len(trimmedIn) == 0 || trimmedIn[0] != '[') && decodeJSON(q.Input, &s) == nil {
 		r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: Text, Text: s}}})
 	} else {
 		var items []rItem
@@ -408,7 +417,11 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 					role = "assistant"
 				}
 				var parts []Part
-				if !facts || role != "assistant" {
+				if facts {
+					if role != "assistant" {
+						parts = responsesFactParts(it.Content)
+					}
+				} else {
 					parts = responsesParts(it.Content)
 				}
 				if it.Role == "system" || it.Role == "developer" {
@@ -476,7 +489,10 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				r.Messages = append(r.Messages, Message{Role: "assistant", Parts: []Part{{Kind: ToolCall, ID: it.CallID, Name: toolSearch, Args: parseArgs(string(it.Arguments))}}})
 			case it.Type == "tool_search_output":
 				found = append(found, it.Tools...)
-				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID, Text: searchFound(it.Tools)}}})
+				// the tools it found, loaded here: where the upstream takes
+				// them in place (Request.LoadedInPlace) they go after this
+				// result, and the tools and earlier items keep the prefix
+				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID, Text: searchFound(it.Tools), Loads: foundNames(it.Tools)}}})
 			case (it.Type == "function_call_output" || it.Type == "custom_tool_call_output") && facts:
 				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID}}})
 			case it.Type == "function_call_output" || it.Type == "custom_tool_call_output":
@@ -567,11 +583,14 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				r.WebAccess = t.ExternalWebAccess
 			}
 		}
+		// a tool a search found is loaded where its result is
+		// (Part.Loads), not from the start
+		searched := i >= sent
 		switch t.Type {
 		case "function":
-			offer(i, Tool{Name: t.Name, Description: t.Description, Schema: unsealed(t.Parameters), Strict: t.Strict != nil && *t.Strict}, nsTool{})
+			offer(i, Tool{Name: t.Name, Description: t.Description, Schema: unsealed(t.Parameters), Strict: t.Strict != nil && *t.Strict, Deferred: searched}, nsTool{})
 		case "custom":
-			offer(i, Tool{Name: t.Name, Description: customDescription(t), Schema: customSchema}, nsTool{Name: t.Name, Custom: true})
+			offer(i, Tool{Name: t.Name, Description: customDescription(t), Schema: customSchema, Deferred: searched}, nsTool{Name: t.Name, Custom: true})
 		case "namespace":
 			// offered flat, as few models know namespaces; a call is given
 			// its namespace back on the way out
@@ -579,9 +598,9 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 				flat := flatName(t.Name, nt.Name)
 				switch nt.Type {
 				case "function":
-					offer(i, Tool{Name: flat, Description: nt.Description, Schema: unsealed(nt.Parameters), Strict: nt.Strict != nil && *nt.Strict}, nsTool{Namespace: t.Name, Name: nt.Name})
+					offer(i, Tool{Name: flat, Description: nt.Description, Schema: unsealed(nt.Parameters), Strict: nt.Strict != nil && *nt.Strict, Deferred: searched}, nsTool{Namespace: t.Name, Name: nt.Name})
 				case "custom":
-					offer(i, Tool{Name: flat, Description: customDescription(nt), Schema: customSchema}, nsTool{Namespace: t.Name, Name: nt.Name, Custom: true})
+					offer(i, Tool{Name: flat, Description: customDescription(nt), Schema: customSchema, Deferred: searched}, nsTool{Namespace: t.Name, Name: nt.Name, Custom: true})
 				}
 			}
 		case toolSearch:
@@ -712,6 +731,8 @@ func searchRoundsBack(msgs []Message, name string) []Message {
 }
 
 func isSearch(p Part) bool { return p.Kind == Search }
+
+func isResult(p Part) bool { return p.Kind == ToolResult }
 
 // claudeSigned is thinking Claude signed, or its redacted_thinking.
 func claudeSigned(p Part) bool {
@@ -953,17 +974,29 @@ func orphanedToolOutputs(body []byte) []byte {
 	return encoded
 }
 
-// pairToolItems gives a Responses request's tool call that no result in
-// the request answers a synthetic one, as pairToolMessages does for a Chat
-// request: an upstream that checks the exchange on the chat form it turns
-// the request into refuses a lone call — Volcengine's coding plan answers
-// 400 "An assistant message with 'tool_calls' must be followed by tool
-// messages responding to each 'tool_call_id'" (#1341), and OpenAI's own
-// Responses API "No tool output found for function call". The result goes
-// at the end of the run of calls and results the call is in, where a chat
-// form has its tool messages. A result with no call is left to
-// orphanedToolOutputs, and one naming a call another request carried
-// (previous_response_id) stays as it is.
+// pairToolItems gives a Responses request's tool call that no result after
+// it answers its result, as pairToolMessages does for a Chat request: an
+// upstream that checks the exchange on the chat form it turns the request
+// into refuses a lone call — Volcengine's coding plan answers 400 "An
+// assistant message with 'tool_calls' must be followed by tool messages
+// responding to each 'tool_call_id'" (#1341), and OpenAI's own Responses
+// API and the ChatGPT backend "No tool output found for function call
+// <id>" — on every turn of the conversation after it.
+//
+// A call is answered by a result after it with its id; a result before
+// every call of its id answers none. A context-compression proxy in front
+// of Pi (JiYiice on X) sent its own call's result before the call, and a
+// call id used again after its first exchange is the same shape: a result
+// anywhere in the input counted as the call's answer, so the call went to
+// the ChatGPT backend unanswered and every retry was refused. Such a call
+// takes the latest result of its kind and id before it that answers
+// nothing, moved, so what the tool said is kept and no id is answered
+// twice; with none, a synthetic one ("the turn was interrupted"). The
+// result goes at the end of the run of calls and results the call is in,
+// where a chat form has its tool messages. A result with no call is left
+// to orphanedToolOutputs, and one naming a call another request carried
+// (previous_response_id) stays as it is. A request whose every call is
+// answered after it comes back byte for byte.
 func pairToolItems(body []byte) []byte {
 	if !bodyHas(body, `_call"`) {
 		return body
@@ -981,40 +1014,96 @@ func pairToolItems(body []byte) []byte {
 		CallID string `json:"call_id"`
 	}
 	items := make([]item, len(input))
-	answered := map[string]bool{}
 	for i, raw := range input {
 		if decodeJSONView(raw, &items[i]) != nil {
 			items[i] = item{}
 		}
-		if t := items[i].Type; (t == "function_call_output" || t == "custom_tool_call_output") && items[i].CallID != "" {
-			answered[items[i].CallID] = true
+	}
+	// resultOf is the kind of result a call of type t is answered by, ""
+	// for an item that isn't such a call
+	resultOf := func(t string) string {
+		switch t {
+		case "function_call":
+			return "function_call_output"
+		case "custom_tool_call":
+			return "custom_tool_call_output"
 		}
+		return ""
+	}
+	isResult := func(t string) bool { return t == "function_call_output" || t == "custom_tool_call_output" }
+	// later[i]: a result after the call at i names its id; spare: the
+	// results, by id, that no call before them names
+	later := make([]bool, len(items))
+	after := map[string]bool{}
+	for i := len(items) - 1; i >= 0; i-- {
+		switch it := items[i]; {
+		case it.CallID == "":
+		case isResult(it.Type):
+			after[it.CallID] = true
+		case resultOf(it.Type) != "":
+			later[i] = after[it.CallID]
+		}
+	}
+	called := map[string]bool{}
+	spare := map[string][]int{}
+	owed := map[int]json.RawMessage{} // a call's index → the result it takes
+	moved := map[int]bool{}           // results that go after their call
+	for i, it := range items {
+		switch {
+		case it.CallID == "":
+		case isResult(it.Type):
+			if !called[it.CallID] {
+				spare[it.CallID] = append(spare[it.CallID], i)
+			}
+		case resultOf(it.Type) != "":
+			called[it.CallID] = true
+			if later[i] {
+				continue
+			}
+			kind := resultOf(it.Type)
+			taken := -1
+			for _, r := range spare[it.CallID] {
+				if !moved[r] && items[r].Type == kind {
+					taken = r
+				}
+			}
+			if taken >= 0 {
+				moved[taken] = true
+				owed[i] = input[taken]
+				continue
+			}
+			owed[i], _ = marshalPlain(map[string]any{"type": kind, "call_id": it.CallID, "output": interruptedTool})
+		}
+	}
+	if len(owed) == 0 {
+		return body
 	}
 	exchange := func(t string) bool {
 		return toolCallItem(t) || toolResultItem(t)
 	}
-	out := make([]json.RawMessage, 0, len(input)+1)
-	var synthetic []json.RawMessage // results owed by the run in progress
-	for i, raw := range input {
-		out = append(out, raw)
-		it := items[i]
-		if (it.Type == "function_call" || it.Type == "custom_tool_call") && it.CallID != "" && !answered[it.CallID] {
-			kind := "function_call_output"
-			if it.Type == "custom_tool_call" {
-				kind = "custom_tool_call_output"
+	// runEnds: no item of the exchange comes next, a moved result left out
+	runEnds := func(i int) bool {
+		for j := i + 1; j < len(items); j++ {
+			if !moved[j] {
+				return !exchange(items[j].Type)
 			}
-			result, _ := marshalPlain(map[string]any{"type": kind, "call_id": it.CallID,
-				"output": "[The result of this tool call is unavailable: the turn was interrupted.]"})
-			synthetic = append(synthetic, result)
-			answered[it.CallID] = true
 		}
-		if len(synthetic) > 0 && exchange(it.Type) && (i+1 == len(input) || !exchange(items[i+1].Type)) {
-			out = append(out, synthetic...)
-			synthetic = nil
-		}
+		return true
 	}
-	if len(out) == len(input) {
-		return body
+	out := make([]json.RawMessage, 0, len(input)+len(owed))
+	var due []json.RawMessage // results owed by the run in progress
+	for i, raw := range input {
+		if moved[i] {
+			continue
+		}
+		out = append(out, raw)
+		if r, ok := owed[i]; ok {
+			due = append(due, r)
+		}
+		if len(due) > 0 && exchange(items[i].Type) && runEnds(i) {
+			out = append(out, due...)
+			due = nil
+		}
 	}
 	q["input"], _ = marshalPlain(out)
 	encoded, err := marshalPlain(q)
@@ -1074,12 +1163,21 @@ func withoutSearchCalls(body []byte) []byte {
 }
 
 // mergeTurns joins consecutive messages of the same role, since the
-// Responses API splits an assistant turn into one item per part.
+// Responses API splits an assistant turn into one item per part. A user
+// message joined after tool results is marked where it begins (opens): the
+// message Codex sends next after a turn that ended on its tool results —
+// interrupted, or failed with no answer — is the user's next turn, as a
+// message after a Chat tool message or an Anthropic tool_result message
+// is, and turnIn tells it so.
 func mergeTurns(msgs []Message) []Message {
 	var out []Message
 	for _, m := range msgs {
 		if n := len(out); n > 0 && out[n-1].Role == m.Role && (m.Role == "user" || m.Role == "assistant") {
+			at := len(out[n-1].Parts)
 			out[n-1].Parts = append(out[n-1].Parts, m.Parts...)
+			if m.Role == "user" && len(m.Parts) > 0 && !slices.ContainsFunc(m.Parts, isResult) && slices.ContainsFunc(out[n-1].Parts[:at], isResult) {
+				out[n-1].Parts[at].opens = true
+			}
 			continue
 		}
 		out = append(out, m)
@@ -1121,9 +1219,149 @@ func responseInstructions(r *Request) *Request {
 	return &out
 }
 
+// responsesFactParts reads the part kinds and text of a Responses message for
+// readFacts without unquoting or copying inline image/file payloads.
+func responsesFactParts(raw json.RawMessage) []Part {
+	trimmed := trimJSON(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		if s, ok := factStringView(trimmed); ok && s != "" {
+			return []Part{{Kind: Text, Text: s}}
+		}
+		return nil
+	}
+	if trimmed[0] != '[' {
+		return nil
+	}
+	var out []Part
+	fallback := false
+	eachElement(trimmed, func(el []byte) bool {
+		if len(el) == 0 || bytes.Equal(el, []byte("null")) {
+			return true
+		}
+		if el[0] != '{' {
+			fallback = true
+			return false
+		}
+		var typ, textRaw, imgRaw, fileData, fileURL, fileID, fileName, fileObj []byte
+		eachMember(el, func(k, v []byte) bool {
+			switch {
+			case keyIs(k, "type"):
+				if v[0] != '"' && v[0] != 'n' {
+					fallback = true
+					return false
+				}
+				if s, ok := stringBytes(v); ok {
+					typ = s
+				}
+			case keyIs(k, "text"):
+				if v[0] != '"' && v[0] != 'n' {
+					fallback = true
+					return false
+				}
+				textRaw = v
+			case keyIs(k, "image_url"):
+				imgRaw = v
+			case keyIs(k, "file_data"):
+				fileData = v
+			case keyIs(k, "file_url"):
+				fileURL = v
+			case keyIs(k, "file_id"):
+				fileID = v
+			case keyIs(k, "filename"):
+				fileName = v
+			case keyIs(k, "file"):
+				fileObj = v
+			case isFoldOnlyKey(k, "type"), isFoldOnlyKey(k, "text"),
+				isFoldOnlyKey(k, "image_url"), isFoldOnlyKey(k, "file_data"),
+				isFoldOnlyKey(k, "file_url"), isFoldOnlyKey(k, "file_id"),
+				isFoldOnlyKey(k, "filename"), isFoldOnlyKey(k, "file"):
+				fallback = true
+				return false
+			}
+			return true
+		})
+		if fallback {
+			return false
+		}
+		switch string(typ) {
+		case "input_text", "output_text", "text":
+			var t string
+			if len(textRaw) > 0 && textRaw[0] == '"' {
+				var ok bool
+				if t, ok = factStringView(textRaw); !ok {
+					fallback = true
+					return false
+				}
+			}
+			out = append(out, Part{Kind: Text, Text: t})
+		case "input_image":
+			if jsonStringNonEmpty(imgRaw) {
+				out = append(out, Part{Kind: Image})
+			}
+		case "input_file":
+			var nestedFD, nestedFID []byte
+			if len(fileObj) > 0 && fileObj[0] == '{' {
+				eachMember(fileObj, func(k, v []byte) bool {
+					switch {
+					case keyIs(k, "file_data"):
+						nestedFD = v
+					case keyIs(k, "file_id"):
+						nestedFID = v
+					case isFoldOnlyKey(k, "file_data"), isFoldOnlyKey(k, "file_id"):
+						fallback = true
+						return false
+					}
+					return true
+				})
+				if fallback {
+					return false
+				}
+			}
+			var srcRaw []byte
+			switch {
+			case jsonStringNonEmpty(fileData):
+				srcRaw = fileData
+			case jsonStringNonEmpty(fileURL):
+				srcRaw = fileURL
+			case jsonStringNonEmpty(nestedFD):
+				srcRaw = nestedFD
+			}
+			if len(srcRaw) > 0 {
+				if jsonDataNonEmpty(srcRaw) {
+					out = append(out, Part{Kind: File})
+				} else {
+					fallback = true
+					return false
+				}
+			} else if jsonStringNonEmpty(fileID) || jsonStringNonEmpty(nestedFID) {
+				var fn string
+				if jsonStringNonEmpty(fileName) {
+					var ok bool
+					if fn, ok = factStringView(fileName); !ok {
+						fallback = true
+						return false
+					}
+				}
+				if videoFileType("", fn) == "" {
+					out = append(out, Part{Kind: File})
+				}
+			}
+		}
+		return true
+	})
+	if fallback {
+		return responsesParts(raw)
+	}
+	return out
+}
+
 func responsesParts(raw json.RawMessage) []Part {
+	trimmed := trimJSON(raw)
 	var s string
-	if decodeJSON(raw, &s) == nil {
+	if (len(trimmed) == 0 || trimmed[0] != '[') && decodeJSON(raw, &s) == nil {
 		if s == "" {
 			return nil
 		}
@@ -1547,7 +1785,11 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	if r.CacheKey != "" {
 		out["prompt_cache_key"] = r.CacheKey
 	}
-	if r.System != "" {
+	if r.System != "" && provider.InstructionsAfterInput(model) {
+		// GPT-6.2 reads top-level instructions after the input, uncached
+		// every turn: the system prompt goes first in it instead
+		out["input"] = append([]any{provider.DeveloperMessage(r.System)}, input...)
+	} else if r.System != "" {
 		out["instructions"] = r.System
 	}
 	if r.MaxTokens > 0 {
@@ -1565,8 +1807,9 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	if r.Fast && (host == "chatgpt.com" || host == "api.openai.com") {
 		out["service_tier"] = "priority"
 	}
-	// Ultrafast only the ChatGPT backend offers
-	if r.Ultrafast && host == "chatgpt.com" {
+	// Ultrafast the ChatGPT backend offers, and OpenAI's API on the models
+	// its Ultrafast mode names (OoopsHh on X); elsewhere it goes as Fast
+	if r.Ultrafast && (host == "chatgpt.com" || host == "api.openai.com" && provider.OpenAIUltra(model)) {
 		out["service_tier"] = "ultrafast"
 	}
 	if r.OwnTier && r.Tier != "" {
@@ -1636,6 +1879,12 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 		out["include"] = include
 	}
 	b, _ := marshalBody(out, "input")
+	// an item a steer or a notice put inside a run of calls and results
+	// goes after the run, as a relayed request's does (joinToolRuns):
+	// a strict upstream reads the run as ended there and refuses the
+	// call's own answer "No tool output found for tool call <id>", every
+	// turn of the conversation after (#7975)
+	b = joinToolRuns(b)
 	// a call the client left unanswered (a turn it interrupted) gets its
 	// synthetic result, as buildChat's pairToolMessages and
 	// buildAnthropic's pairToolBlocks give one: the Responses API refuses
@@ -1668,6 +1917,8 @@ type rUsage struct {
 	OutputTokensDetails struct {
 		ReasoningTokens int `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
+	// Quota: as cUsage's, read and never told
+	Quota json.RawMessage `json:"quota,omitempty"`
 }
 
 // usage: input_tokens is the whole prompt, what was read from the cache and
@@ -1675,7 +1926,7 @@ type rUsage struct {
 func (u rUsage) usage() Usage {
 	d := u.InputTokensDetails
 	return Usage{Input: max(u.InputTokens-d.CachedTokens-d.CacheWriteTokens, 0), Output: u.OutputTokens,
-		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens}
+		CacheRead: d.CachedTokens, CacheWrite: d.CacheWriteTokens, Reasoning: u.OutputTokensDetails.ReasoningTokens, Counted: quotaModel(u.Quota)}
 }
 
 func (u Usage) responses() map[string]any {
@@ -1712,6 +1963,9 @@ type responsesDecoder struct {
 	// output_index: an upstream whose ids change per event (Copilot's)
 	// does the same item done by another (#2974)
 	addedID map[int]string
+	// thought: a summary part of the open reasoning item has given text,
+	// so the next part is set apart from it
+	thought bool
 }
 
 // rCall is a function_call item added before its arguments came (#3985):
@@ -1933,6 +2187,7 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 		}
 		if ev.Item.Type == "reasoning" {
 			// an item of its own, by the id the upstream gave it (#1445)
+			d.thought = false
 			emit(Event{Kind: KThinkStart, ID: ev.Item.ID})
 			if d.addedID == nil {
 				d.addedID = map[int]string{}
@@ -1944,8 +2199,20 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 	case "response.output_text.delta":
 		d.endCall(emit)
 		emit(Event{Kind: KText, Text: ev.Delta})
+	case "response.reasoning_summary_part.added":
+		// a summary comes in parts, each a heading and its paragraph; a
+		// client given them as one text is given them apart, as the
+		// Responses readers set them (pi-ai's adds "\n\n" a part), not
+		// one part's heading run on into the last one's sentence
+		if d.thought {
+			d.thought = false
+			emit(Event{Kind: KThink, Text: "\n\n"})
+		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		d.endCall(emit)
+		if ev.Delta != "" && ev.Type == "response.reasoning_summary_text.delta" {
+			d.thought = true
+		}
 		emit(Event{Kind: KThink, Text: ev.Delta})
 	case "response.function_call_arguments.delta":
 		if d.giving == nil {
@@ -2038,7 +2305,10 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 			if status == 0 {
 				status, said = fs, fsaid
 			}
-			emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said})
+			if status == 0 {
+				status = namedEventStatus(data)
+			}
+			emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())})
 			return nil
 		}
 		// the reply ends: every call still waiting goes before its stop
@@ -2074,7 +2344,10 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 		if status == 0 {
 			status, said = fs, fsaid
 		}
-		emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said})
+		if status == 0 {
+			status = namedEventStatus(data)
+		}
+		emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said, Resets: saidResets(data, time.Now())})
 	}
 	return nil
 }
@@ -2103,11 +2376,23 @@ func requestRefused(data string) (int, json.RawMessage) {
 // to the hold that decides whether to ask again, not as magpie's api_error
 // (magpie-releases#18). Without Said it is left as it was.
 func saidError(failed map[string]any, said json.RawMessage) {
-	e := gjson.GetBytes(said, "error")
+	e := topGet(said, "error")
 	for _, k := range []string{"type", "code", "param"} {
 		if v := e.Get(k); v.Type == gjson.String && v.String() != "" {
 			failed[k] = v.String()
 		}
+	}
+}
+
+// resetsSaid puts on failed, an error event magpie writes, when the limit
+// that refused the request renews, as the upstream said it (Event.Resets,
+// in unix seconds, ChatGPT's resets_at): held before the reply began, the
+// event is what the rest is read from (resetsIn), and without it a Claude
+// Code turn on doubao-work's spent month rested a quarter of an hour
+// (aaron0x10 on X).
+func resetsSaid(failed map[string]any, t time.Time) {
+	if !t.IsZero() {
+		failed["resets_at"] = t.Unix()
 	}
 }
 
@@ -2165,7 +2450,7 @@ func callTo(item map[string]any, name string, named map[string]nsTool) map[strin
 		// Codex runs its tool search itself, from the item it knows it by
 		args, _ := item["arguments"].(string)
 		delete(item, "name")
-		item["type"], item["execution"], item["arguments"] = "tool_search_call", "client", parseArgs(args)
+		item["type"], item["execution"], item["arguments"] = "tool_search_call", "client", searchCallArgs(args)
 	} else if q.Custom {
 		// a custom tool's call carries its free-form input, not arguments
 		args, _ := item["arguments"].(string)
@@ -2478,6 +2763,7 @@ func (e *responsesEncoder) event(ev Event) {
 		}
 		failed := map[string]any{"code": code, "message": ev.Text}
 		saidError(failed, ev.Said)
+		resetsSaid(failed, ev.Resets)
 		e.send("response.failed", map[string]any{"response": e.response("failed", map[string]any{"error": failed})})
 	}
 	e.col.add(ev)

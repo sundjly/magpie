@@ -120,28 +120,31 @@ func Tidy(p Plan) ([]Change, error) {
 					if m.Created.Before(into.Created) {
 						into.Created = m.Created
 					}
-					if m.Used.After(into.Used) {
-						into.Used = m.Used
-					}
-					into.Uses += m.Uses
+					passOn(into, m)
 				}
 				slices.SortStableFunc(into.Sources, func(a, b Source) int { return a.At.Compare(b.At) })
 				into.Sources = keepSources(into.Sources)
 				f.Memories = append(f.Memories, into)
 				c.New = true
 			}
+			// the one kept stands for every member now: reinforced, with
+			// what a new one was given of theirs (passOn)
+			reinforce(into, t)
 			c.Into, c.Text = into.ID, into.Text
 			for _, m := range ms {
 				if m == into {
 					continue
 				}
 				c.IDs, c.Was = append(c.IDs, m.ID), append(c.Was, m.Status)
+				f.leaves(m, ByTidy)
 				m.Status, m.SupersededBy, m.Updated = Superseded, into.ID, t
 			}
+			f.tally().Updated++
 			out = append(out, c)
 		}
 		aside := func(m *Memory, why string) {
 			out = append(out, Change{Action: SetAside, IDs: []string{m.ID}, Was: []string{m.Status}, Text: m.Text, Why: why})
+			f.leaves(m, ByTidy)
 			m.Status, m.Updated = Archived, t
 		}
 		for _, s := range p.Stale {

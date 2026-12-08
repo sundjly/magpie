@@ -286,10 +286,12 @@ var almaSeen struct {
 }
 
 // almaMagpie is magpie's provider among Alma's: the one named magpie, or
-// an OpenAI-shaped one at the gateway. Nil if there is none.
+// an OpenAI-shaped one at the gateway. Nil if there is none. One named
+// magpie at another machine's address is the user's own, a magpie on a
+// server say (Alex on Discord), and never this magpie's.
 func almaMagpie(ps []almaProvider) *almaProvider {
 	for i := range ps {
-		if ps[i].Name == magpieID && (ps[i].Type == "openai" || ps[i].Type == "custom") {
+		if ps[i].Name == magpieID && (ps[i].Type == "openai" || ps[i].Type == "custom") && !onAnotherMachine(ps[i].BaseURL) {
 			return &ps[i]
 		}
 	}
@@ -333,7 +335,13 @@ func almaModels() (ids []string, known []map[string]any) {
 			}
 			caps["imageOutput"] = true
 		} else {
+			// named as Alma's list names a chat model (#8645: it was the
+			// bare model id whatever Provider in model names said)
 			_, name, _ := strings.Cut(d, "/")
+			ims := gateway.ImageModelsFor("alma")
+			if i := slices.IndexFunc(ims, func(m gateway.ImageModel) bool { return m.ID == d }); i >= 0 {
+				name = ims[i].Name
+			}
 			ids = append(ids, d)
 			known = append(known, map[string]any{"id": d, "name": name, "capabilityOverrides": map[string]any{"imageOutput": true}})
 		}
@@ -833,10 +841,16 @@ var almaOS = runtime.GOOS
 
 func alma() *Agent {
 	dir := almaDir(almaOS)
-	return &Agent{
+	a := &Agent{
 		ID: "alma", Name: "Alma", Icon: "alma",
 		UA:  []string{"alma"},
 		Dir: dir, Path: almaAPI,
+		Unwire: func() error {
+			if prefixed(almaGet()) {
+				return nil
+			}
+			return almaSet("")
+		},
 		Check: func() string {
 			s, err := almaSettingsSeen()
 			if err != nil {
@@ -901,4 +915,18 @@ func alma() *Agent {
 			},
 		}},
 	}
+	// A provider the user set up in Alma can be used directly as before.
+	// Its presence alone joins Alma only after magpie has connected it.
+	a.Joined = func() bool {
+		if !a.setUp() || stashShared()[almaTakeOut] != "" {
+			return false
+		}
+		ps, err := almaProvidersSeen()
+		if err != nil {
+			return false
+		}
+		p := almaMagpie(ps)
+		return p != nil && p.Enabled
+	}
+	return a
 }
