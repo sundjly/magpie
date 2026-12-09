@@ -59,6 +59,20 @@ func init() {
 		}
 		return ""
 	}
+	// a comment sent to agy starts it as `magpie agy run` does: on
+	// magpie's gateway, with its settings and model
+	gateway.SendStart = func(id string) (env, args []string) {
+		a := Starter(id)
+		if a == nil {
+			return nil, nil
+		}
+		s := a.Start()
+		args = slices.Clone(s.Args)
+		if s.Flag != "" && s.Model != "" {
+			args = append(args, s.Flag, s.Model)
+		}
+		return s.Env, args
+	}
 	// a Copilot CLI signed in inside a running distro (#723)
 	provider.CopilotWSLDirs = copilotWSLDirs
 	// the Codex app's app-server is restarted when magpie becomes Codex's
@@ -1415,6 +1429,15 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 	onMagpie := func() bool {
 		return usesMagpie(get("model"), file().small()) || id == "opencode" && at.spell == nil && openChamberOnMagpie()
 	}
+	// this machine's OpenCode config is OpenChamber's too, and whose models
+	// magpie's provider there lists follows which of the two is on magpie
+	// (openCodeListOf): a change of model is written again with them
+	relist := func() error {
+		if id == "opencode" && at.spell == nil {
+			return file().sync(false)
+		}
+		return nil
+	}
 	set := func(key string) func(string) error {
 		put := func(v string) error {
 			if key == "small_model" {
@@ -1431,7 +1454,7 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 					return err
 				}
 				if onMagpie() {
-					return nil
+					return relist()
 				}
 				if err := edit.DelJSON(path, "provider."+magpieID, openCodeNativeKey); err != nil {
 					return err
@@ -1442,7 +1465,10 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 			if err != nil {
 				return err
 			}
-			return put(v)
+			if err := put(v); err != nil {
+				return err
+			}
+			return relist()
 		}
 	}
 	// the model's default variant (opencode_effort.go), OpenCode's own

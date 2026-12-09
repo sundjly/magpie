@@ -64,6 +64,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/bridgesid"
+	"github.com/yetone/magpie/internal/budget"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/claudecode"
 	"github.com/yetone/magpie/internal/claudetui"
@@ -215,6 +216,10 @@ type subscriptionRun struct {
 	names map[string]string
 
 	mu sync.Mutex
+	// readClaim is the turns come back on the account as the request
+	// the run answers now took its lane: its rate_limit_event, telling
+	// a window, makes it good (#9148). Under mu.
+	readClaim readClaim
 	// sending is held across a send to the segment and taken before it is
 	// closed, so a send blocked on a full segment no one reads yet holds
 	// this, not mu: the request's heard, stderr and abort go on meanwhile
@@ -365,6 +370,14 @@ type subscriptionRun struct {
 	// client never sees
 	search     func(ctx context.Context, query string) (string, []Hit, error)
 	searchName string
+	// fetch answers magpie's web_fetch tool for the current turn (nil when
+	// not offered on this turn), while fetchNames remembers every web_fetch
+	// tool name magpie ever attached to this run's MCP server so a later
+	// turn with SearchFetch off or no search still intercepts lingering
+	// calls inside magpie instead of leaking them to the client.
+	fetch      func(ctx context.Context, who access.Identity, callFor *CallFor, a fetchArgs) (string, error)
+	fetchNames map[string]bool
+	fetchFor   *CallFor
 	// advice answers Claude Code's advisor (advisor_serve.go), which the
 	// client is told of as Anthropic's server tells it: for the request
 	// the run now answers, adviceReq, its nth call made after said. The
@@ -879,7 +892,7 @@ func (c claudeCLI) asRoot(env []string) []string {
 // one in WSL is handed (wslrun's Env).
 var claudeEnvVars = []string{"ENABLE_CLAUDEAI_MCP_SERVERS", "DISABLE_AUTO_COMPACT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
 	"DISABLE_TELEMETRY", "DO_NOT_TRACK", "DISABLE_ERROR_REPORTING", "DISABLE_AUTOUPDATER", "ANTHROPIC_BETAS",
-	"CLAUDE_CODE_EXTRA_BODY", "DISABLE_PROMPT_CACHING", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"}
+	"CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_DISABLE_ARTIFACT", "DISABLE_PROMPT_CACHING", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"}
 
 // env is env for a run in config directory configDir ("" for the account
 // Claude Code is signed in to): for one in WSL, what of it goes in.
@@ -2268,6 +2281,11 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 			run.abortFor("it could not be told the next turn's effort: " + err.Error())
 			return nil, nil
 		}
+	}
+	// told before the turn, as its rate_limit_event may come before
+	// resume returns (#9148)
+	if req.runTold != nil {
+		req.runTold(run)
 	}
 	if err := run.tell(line); err != nil {
 		run.abortFor("it could not be told the next turn: " + err.Error())
@@ -4626,7 +4644,7 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
 		"ANTHROPIC_BASE_URL": true, "ANTHROPIC_API_KEY": true, "ANTHROPIC_AUTH_TOKEN": true,
 		"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SSE_PORT": true,
 		"CLAUDE_CODE_OAUTH_TOKEN": true, "CLAUDE_CODE_PROMPT_CACHE_TTL": true, "FORCE_PROMPT_CACHING_5M": true,
-		"CLAUDE_CODE_EXTRA_BODY": true, "ANTHROPIC_BETAS": true,
+		"CLAUDE_CODE_EXTRA_BODY": true, "ANTHROPIC_BETAS": true, "CLAUDE_CODE_DISABLE_ARTIFACT": true,
 	}
 	// magpie's routing names, never Anthropic's (claudeModelEnv)
 	for _, k := range claudeModelEnv {
@@ -4649,6 +4667,10 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
 		// model that itself, and a status changing with each commit undoes
 		// the cache from there on
 		"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1",
+		// a run has no Artifact tool, but while it is eligible Claude Code
+		// still names a scratchpad in its environment (2.1.334). The caller's
+		// tools then put files there, and removeSession deletes them (#8651)
+		"CLAUDE_CODE_DISABLE_ARTIFACT=1",
 		// the cache kept as the user picked (claudeRunTTL), stated so that
 		// the marks magpie puts in the first message (renderClaudePrompt,
 		// Request.cacheTTL) are the same: Anthropic refuses a 1h mark after
@@ -4990,7 +5012,8 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		r.mu.Lock()
 		called := name
 		name = declaredName(r.names, rest)
-		search := r.search != nil && name == r.searchName || r.answerName != "" && name == r.answerName ||
+		search := r.search != nil && name == r.searchName || r.fetchNames[name] ||
+			r.answerName != "" && name == r.answerName ||
 			r.advice != nil && name == advisorTool
 		refused := r.allowed != nil && !r.allowed[name]
 		// a tool the client announced but hasn't loaded yet (Claude
@@ -5023,6 +5046,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 	}
 	// begin starts a message: the reply's first, or one it goes on in,
 	// after Claude Code's own call or an attempt cut short
+	ownSearches := 0
 	begin := func(id, model string, u cliUsage) {
 		own, theirs, stopped, shown = map[int]bool{}, false, false, false
 		if inside || cut {
@@ -5043,6 +5067,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		}
 		replyModel = model
 		begun = true
+		ownSearches = 0
 		before, this = lateUsage.gateway(), Usage{}
 		lateUsage = cliUsage{}
 		calls, retold = textCalls{}, false
@@ -5276,7 +5301,15 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			// Claude Code is signed in to by now: switched off the
 			// owner's, what it says is another's (nil_1024)
 			if user, own := ownerAccount(r.owned()); user != "" && !(own && provider.ClaudeCodeMovedOff(user)) {
-				provider.NoteClaudeLimitsWithOverage(user, claudeLimits(envelope.RateLimitInfo), claudeUsingOverage(envelope.RateLimitInfo))
+				// the reading it tells has the turns come back as the
+				// request took its lane: one telling no window has
+				// nothing to count them in (#9148)
+				r.mu.Lock()
+				claim := r.readClaim
+				r.mu.Unlock()
+				if provider.NoteClaudeLimitsWithOverage(user, claudeLimits(envelope.RateLimitInfo), claudeUsingOverage(envelope.RateLimitInfo)) {
+					claim.told()
+				}
 			}
 			refusedTill = rejectedTill(envelope.RateLimitInfo, time.Now())
 			return
@@ -5518,15 +5551,21 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		}
 		if envelope.Type == "user" && json.Unmarshal(envelope.ToolUseResult, &searched) == nil && searched.Query != "" && searched.Results != nil {
 			var hits []Hit
+			ran := 0
 			for _, raw := range searched.Results {
 				var found struct {
 					Content []Hit `json:"content"`
 				}
-				if json.Unmarshal(raw, &found) == nil {
+				if json.Unmarshal(raw, &found) == nil && found.Content != nil {
+					ran++
 					hits = append(hits, found.Content...)
 				}
 			}
 			r.emit(Event{Kind: KSearch, Text: searched.Query, Hits: hits})
+			if ran > 0 {
+				ownSearches += ran
+				r.emit(Event{Kind: KUsage, Usage: Usage{searches: ownSearches}})
+			}
 			return
 		}
 		if envelope.Type != "stream_event" {
@@ -5675,6 +5714,7 @@ type cliUsage struct {
 	OutputDetails struct {
 		Thinking int `json:"thinking_tokens"`
 	} `json:"output_tokens_details"`
+	ServerToolUse *aServerToolUse `json:"server_tool_use"`
 }
 
 // claudeLimits are the allowance windows a rate_limit_event's info tells:
@@ -5766,13 +5806,14 @@ func (u Usage) carryUpdate(this, before Usage) Usage {
 // the message after Claude Code's own tool call, a search round. What
 // they wrote out was streamed to the client as it came, so their output
 // and reasoning are added to this one's. Their prompt (input, cache
-// reads and writes) is billed as the reply's Deferred and never told as
-// its own: a client reads the last reply's prompt back as how full its
-// conversation is, and each later request re-sent what the earlier one
-// had, so a reply told the sum read twice its size and Claude Code
-// compacted early (sleepy_shibe on Discord; WorkBuddy, #5115). update
-// is whether u only updates what the client was told (a message_delta),
-// so only the counts it has are added to.
+// reads and writes) is billed as the reply's Deferred and told apart in
+// usage.magpie_deferred (billable, never context, #9584), never folded
+// into its own prompt: a client reads the last reply's prompt back as
+// how full its conversation is, and each later request re-sent what the
+// earlier one had, so a reply told the sum read twice its size and
+// Claude Code compacted early (sleepy_shibe on Discord; WorkBuddy,
+// #5115). update is whether u only updates what the client was told (a
+// message_delta), so only the counts it has are added to.
 func (u Usage) after(before Usage, update bool) Usage {
 	b := before.billed()
 	u = u.plus(Usage{Output: b.Output, Reasoning: b.Reasoning}, update)
@@ -5823,6 +5864,9 @@ func (u cliUsage) gateway() Usage {
 		out.cacheCreationHasCounts = c.Ephemeral5m+c.Ephemeral1h > 0
 		out.CacheWrite = max(out.CacheWrite, c.Ephemeral5m+c.Ephemeral1h)
 		out.CacheWrite1h = c.Ephemeral1h
+	}
+	if u.ServerToolUse != nil && u.ServerToolUse.WebSearchRequests > 0 {
+		out.searches = u.ServerToolUse.WebSearchRequests
 	}
 	return out
 }
@@ -7359,6 +7403,7 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 	run.mu.Lock()
 	call.Name = declaredName(run.names, call.Name)
 	search, searchName, answerName := run.search, run.searchName, run.answerName
+	fetch, ownFetch, fetchFor := run.fetch, run.fetchNames[call.Name], run.fetchFor
 	advice, asker := run.advice, run.asker
 	run.mu.Unlock()
 	if answerName != "" && call.Name == answerName {
@@ -7397,6 +7442,34 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 		}
 		run.emit(Event{Kind: KSearch, Text: a.Query, Hits: hits})
 		writeJSON(w, 200, mcpToolResult{Content: []map[string]any{{"type": "text", "text": found}}})
+		return
+	}
+	if ownFetch {
+		if fetch == nil || !settings.Shared().SearchFetch {
+			writeJSON(w, 200, mcpToolResult{Content: []map[string]any{{"type": "text", "text": "web_fetch isn't available for this turn."}}, IsError: true})
+			return
+		}
+		var a fetchArgs
+		_ = json.Unmarshal(call.Arguments, &a)
+		// within the minute Claude Code's MCP client waits for a call
+		// (readPage uses at most 20s for PageReader + 30s for fetchPage = 50s)
+		ctx, cancel := context.WithTimeout(access.WithIdentity(r.Context(), asker), 55*time.Second)
+		defer cancel()
+		got, err := fetch(ctx, asker, fetchFor, a)
+		// the client is shown the page read, as Anthropic's web_fetch
+		// shows it, or that it couldn't be (search_fetch_card.go)
+		run.emit(fetchCardEvent(a, got, err))
+		if err != nil {
+			msg := err.Error()
+			var refused *budget.Refusal
+			if errors.As(err, &refused) {
+				log.Printf("claude: web_fetch refused: %v", refused)
+				msg = "web_fetch isn't available for this turn."
+			}
+			writeJSON(w, 200, mcpToolResult{Content: []map[string]any{{"type": "text", "text": msg}}, IsError: true})
+			return
+		}
+		writeJSON(w, 200, mcpToolResult{Content: []map[string]any{{"type": "text", "text": got}}})
 		return
 	}
 	run.mu.Lock()
@@ -8247,6 +8320,11 @@ func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []
 	return req, err
 }
 
+// afterSubscriptionStart, when non-nil in tests, runs right after start
+// returns and before serveSubscriptionAs calls req.runTold(run), pinning the
+// window a resumed run's agent could otherwise race ahead of req.runTold.
+var afterSubscriptionStart func()
+
 // serveSubscriptionAs is serveSubscription, redo the code of a turn asked
 // again as claude -p after the interactive mode's run failed with nothing
 // of the reply said (redoAsPrint): thirdPartyCode, refused as a
@@ -8343,6 +8421,14 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		answer = answerTool(req.Tools, req.Format.schema())
 		req.Tools = append(slices.Clone(req.Tools), answer)
 	}
+	// Record whether the client asked for web search and which tools the
+	// client itself declared before magpie clears req.WebSearch (SearchAll)
+	// or appends its own internal tools.
+	askedWebSearch := req.WebSearch
+	clientTools := map[string]bool{}
+	for _, t := range req.Tools {
+		clientTools[t.Name] = true
+	}
 	// Claude Code runs its own WebSearch unless Settings asks magpie to
 	// search for every model (SearchAll), when only magpie's tool is given.
 	var search Tool
@@ -8352,6 +8438,33 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		req = &withoutWeb
 		search = searchTool(req.Tools)
 		req.Tools = append(slices.Clone(req.Tools), search)
+	}
+	// When Settings turns on SearchFetch, give a Claude Code search turn
+	// magpie's guarded web_fetch (answered in the gateway) unless this is
+	// magpie's own searcher sub-request or the client offers a fetch tool.
+	var fetch Tool
+	if name == "Claude Code" && askedWebSearch && !searching(r.Context()) && settings.Shared().SearchFetch && !clientOffersFetch(req, from, body) {
+		fetch = bridgeFetchTool(req.Tools)
+		req.Tools = append(slices.Clone(req.Tools), fetch)
+	}
+	bindFetch := func(run *subscriptionRun) {
+		for existing := range run.fetchNames {
+			if clientTools[existing] {
+				delete(run.fetchNames, existing)
+			}
+		}
+		if fetch.Name != "" {
+			if run.fetchNames == nil {
+				run.fetchNames = map[string]bool{}
+			}
+			run.fetchNames[fetch.Name] = true
+			run.fetch = s.runWebFetch
+			run.fetchFor = &CallFor{Agent: callerOf(r).agent, Model: unprefixed(req.Model)}
+			run.asker = access.Caller(r.Context())
+		} else {
+			run.fetch = nil
+			run.fetchFor = nil
+		}
 	}
 	// and asks the advisor with magpie's tool, which magpie answers
 	if req.Advisor != "" {
@@ -8467,6 +8580,8 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 			// choose none once it has its tools' results
 			run.mu.Lock()
 			run.allowed = allowedTools(req)
+			run.readClaim, _ = r.Context().Value(readClaimKey{}).(readClaim)
+			bindFetch(run)
 			run.mu.Unlock()
 			run.adviseOn(withAdviseFor(r.Context(), r.Header), req, s.adviceRound)
 			events, err = run.continueWith(withTaskNotices(withSkillBodies(results, req.Messages), req.Messages), saidWithResults(req.Messages), more)
@@ -8506,9 +8621,11 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		req.runTold = func(run *subscriptionRun) {
 			run.mu.Lock()
 			run.tools = tools
+			run.readClaim, _ = r.Context().Value(readClaimKey{}).(readClaim)
 			if search.Name != "" {
 				run.search, run.searchName = s.webSearch, search.Name
 			}
+			bindFetch(run)
 			if answer.Name != "" && run.tui {
 				run.answerName, run.answerSchema = answer.Name, answerSchema
 			}
@@ -8516,6 +8633,9 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		}
 		run, events, err = start(r.Context(), req)
 		if err == nil {
+			if fn := afterSubscriptionStart; fn != nil {
+				fn()
+			}
 			// a run resumed is told this request's too
 			req.runTold(run)
 			run.adviseOn(withAdviseFor(r.Context(), r.Header), req, s.adviceRound)

@@ -215,7 +215,11 @@ var (
 	errTooManyCalls    = errors.New("too many plugin calls are in flight; try again shortly")
 	errProtocolOverrun = errors.New("the plugin sent more of a reply than the host credited; that request was given up on")
 	errHostGone        = errors.New("the plugin host is gone")
-	errLineTooLong     = errors.New("the plugin host sent a line longer than the host reads")
+	// errHostStopping is a call a host turned away because it was being
+	// stopped: retired while it answered nothing, or ended. Nothing of the
+	// call was written, so it goes to the host that took over (onHost).
+	errHostStopping = errors.New("the plugin host was being replaced when the call came")
+	errLineTooLong  = errors.New("the plugin host sent a line longer than the host reads")
 )
 
 // callLimit is the most calls (streaming, RPC or retiring) the host holds at
@@ -499,6 +503,10 @@ type host struct {
 	cancel context.CancelFunc
 	// maxLine overrides maxWireLine for this host; tests lower it.
 	maxLine int
+	// stopping is set, under mu, before the child's stdin is closed: admit
+	// takes no call after it. A caller handed the host just before it was
+	// retired idle had its call written to the closed stdin (#9495).
+	stopping bool
 	// failOnce makes the one failure that ends the host run once, whatever
 	// noticed it (the stdout reader or the stdin writer).
 	failOnce sync.Once
@@ -966,8 +974,7 @@ var retiring = map[*host]bool{}
 // retire stops h now when it answers no call, else once it has answered
 // them (retireWait at most), in the background.
 func (h *host) retire() {
-	if !h.busy() {
-		h.stop()
+	if h.stopIfIdle() {
 		return
 	}
 	hostMu.Lock()
@@ -980,7 +987,10 @@ func (h *host) retire() {
 			hostMu.Unlock()
 		}()
 		end := time.Now().Add(retireWait)
-		for h.busy() && time.Now().Before(end) {
+		for time.Now().Before(end) {
+			if h.stopIfIdle() {
+				return
+			}
 			select {
 			case <-h.dead:
 				return
@@ -991,10 +1001,21 @@ func (h *host) retire() {
 	}()
 }
 
-// busy is whether h is answering a call: a slot is held by every live or
-// retiring call, so this counts a call whose body is still draining too.
-func (h *host) busy() bool {
-	return len(h.slots) > 0
+// stopIfIdle stops h when it answers no call. A slot is held by every live
+// or retiring call, so a call whose body is still draining counts too. The
+// check and the stop are one step under h.mu, where admit takes a slot: a
+// call admitted after it was found idle is never written to a closed stdin.
+func (h *host) stopIfIdle() bool {
+	h.mu.Lock()
+	idle := len(h.slots) == 0
+	if idle {
+		h.stopping = true
+	}
+	h.mu.Unlock()
+	if idle {
+		h.stop()
+	}
+	return idle
 }
 
 // Running is whether a host is up.
@@ -1042,6 +1063,9 @@ var (
 )
 
 func (h *host) stop() {
+	h.mu.Lock()
+	h.stopping = true
+	h.mu.Unlock()
 	h.in.Close()
 	start := time.Now()
 	wait := time.NewTimer(stopWait)
@@ -1810,6 +1834,123 @@ func fetchLine(id int64, r FetchRequest) ([]byte, error) {
 	return append(b, tail...), nil
 }
 
+// callLine is the line of call id: params marshalled with it, or, when
+// they were built as a line's already (paramsBuf), the call's head
+// written into the room left before them, the body not copied again.
+func callLine(id int64, method string, params any) ([]byte, error) {
+	p, ok := params.(lineParams)
+	if !ok {
+		b, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+		return append(b, '\n'), err
+	}
+	m, err := json.Marshal(method)
+	if err != nil {
+		return nil, err
+	}
+	var at [lineHead]byte
+	head := strconv.AppendInt(append(at[:0], `{"id":`...), id, 10)
+	head = append(append(head, `,"method":`...), m...)
+	head = append(head, `,"params":`...)
+	if len(head) > lineHead {
+		return slices.Concat(head, p.b[lineHead:], []byte("}\n")), nil
+	}
+	start := lineHead - len(head)
+	copy(p.b[start:], head)
+	return append(p.b, "}\n"...)[start:], nil
+}
+
+// lineHead is the room a paramsBuf leaves before its params for a call's
+// head: {"id":…,"method":"gatewayRequest","params": fits in it.
+const lineHead = 64
+
+// lineParams is a call's params object as JSON, compacted, after
+// lineHead bytes of room for the head of the line it goes in.
+type lineParams struct{ b []byte }
+
+// paramsBuf builds a call's params with raw JSON values written straight
+// into the line they go in, compacted: json.Marshal took a RawMessage
+// through a buffer grown to it twice over, copied it out, and once more
+// for the line's newline, so a hook's request and reply were some five
+// times their size on every request a gateway hook saw.
+type paramsBuf struct{ b []byte }
+
+// newParams is a paramsBuf with room for size bytes of raw values.
+func newParams(size int) *paramsBuf {
+	b := make([]byte, lineHead+1, lineHead+size+512)
+	b[lineHead] = '{'
+	return &paramsBuf{b: b}
+}
+
+// raw puts key's value v in, compacted, as json.Marshal puts a
+// RawMessage (a nil one is null). It says false, and puts nothing in,
+// when v isn't JSON.
+func (p *paramsBuf) raw(key string, v []byte) bool {
+	if v == nil {
+		v = []byte("null")
+	}
+	mark := len(p.b)
+	p.b = append(append(append(p.b, '"'), key...), `":`...)
+	buf := bytes.NewBuffer(p.b)
+	if json.Compact(buf, v) != nil {
+		p.b = p.b[:mark]
+		return false
+	}
+	p.b = append(escapeSeps(buf.Bytes(), mark), ',')
+	return true
+}
+
+// escapeSeps writes each U+2028 and U+2029 in b[from:] as \u2028 and
+// \u2029, as json.Marshal does, so no reader of the host's lines takes
+// either for the end of one. It moves the bytes after each one along in
+// place, from the end, and copies nothing when there are none.
+func escapeSeps(b []byte, from int) []byte {
+	n := bytes.Count(b[from:], lineSep) + bytes.Count(b[from:], paraSep)
+	if n == 0 {
+		return b
+	}
+	r := len(b)
+	b = slices.Grow(b, 3*n)[:r+3*n]
+	w := len(b)
+	for n > 0 {
+		i := from + bytes.LastIndex(b[from:r], lineSep[:2])
+		if b[i+2] != lineSep[2] && b[i+2] != paraSep[2] {
+			// another character with these two bytes: keep looking before it
+			k := r - i
+			copy(b[w-k:w], b[i:r])
+			w, r = w-k, i
+			continue
+		}
+		last := b[i+2]
+		k := r - (i + 3)
+		copy(b[w-k:w], b[i+3:r])
+		w -= k + 6
+		copy(b[w:], `\u2028`)
+		if last == paraSep[2] {
+			b[w+5] = '9'
+		}
+		r = i
+		n--
+	}
+	return b
+}
+
+var lineSep, paraSep = []byte("\u2028"), []byte("\u2029")
+
+// with is the params: what raw put in, then small's members.
+func (p *paramsBuf) with(small map[string]any) (lineParams, error) {
+	rest, err := json.Marshal(small)
+	if err != nil {
+		return lineParams{}, err
+	}
+	if len(rest) == 2 { // {}
+		if p.b[len(p.b)-1] == ',' {
+			p.b = p.b[:len(p.b)-1]
+		}
+		return lineParams{append(p.b, '}')}, nil
+	}
+	return lineParams{append(p.b, rest[1:]...)}, nil
+}
+
 // enqueueLine is enqueueOwned for a call already a line.
 func (h *host) enqueueLine(ctx context.Context, line []byte, done chan error, c *call, state callState) error {
 	req := writeReq{b: line, done: done}
@@ -2067,9 +2208,12 @@ func (h *host) beginStream(ctx context.Context) (int64, *call, error) {
 func (h *host) admit(stream bool) (int64, *call, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.alive() {
+	if h.stopping || !h.alive() {
 		if stream {
 			<-h.streams
+		}
+		if h.stopping {
+			return 0, nil, errHostStopping
 		}
 		return 0, nil, errHostGone
 	}
@@ -2117,7 +2261,11 @@ func (h *host) call(ctx context.Context, method string, params, out any) error {
 	// interrupt its own load.
 	c.cancellable = method != "init"
 	c.mu.Unlock()
-	if err := h.enqueueCall(ctx, map[string]any{"id": id, "method": method, "params": params}, nil, c); err != nil {
+	line, err := callLine(id, method, params)
+	if err == nil {
+		err = h.enqueueLine(ctx, line, nil, c, callSending)
+	}
+	if err != nil {
 		c.settle(err)
 		return err
 	}
@@ -2169,19 +2317,41 @@ func callWithTimeout(ctx context.Context, method string, params, out any, timeou
 	if timeout > 0 {
 		startup = context.WithoutCancel(ctx)
 	}
-	h, err := get(startup)
-	if err != nil {
-		return err
+	return onHost(func() (*host, error) { return get(startup) }, func(h *host) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ctx := ctx
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		return h.call(ctx, method, params, out)
+	})
+}
+
+// onHost runs do on the host get hands out, and on the next one get hands
+// out when that host was being stopped before do's call was admitted
+// (errHostStopping): a plugin update, a heavy host replaced (recycle) or a
+// moved proxy retires the host between get and the call, and nothing of
+// the call was sent, so the host that took over answers it. The same host
+// handed out again is not asked again.
+func onHost(get func() (*host, error), do func(*host) error) error {
+	var last *host
+	for {
+		h, err := get()
+		if err != nil {
+			return err
+		}
+		if h == last {
+			return errHostStopping
+		}
+		last = h
+		if err := do(h); !errors.Is(err, errHostStopping) {
+			return err
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	return h.call(ctx, method, params, out)
 }
 
 // Plugins is how each plugin fared when the host loaded it, starting the
@@ -2397,14 +2567,19 @@ func Fetch(ctx context.Context, r FetchRequest) (*http.Response, error) {
 	if err := netproxy.Held(ctx); err != nil {
 		return nil, err
 	}
-	h, err := get(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if r.Proxy == "" {
 		r.Proxy = proxyOf(ctx)
 	}
-	id, c, err := h.beginStream(ctx)
+	var (
+		h  *host
+		id int64
+		c  *call
+	)
+	err := onHost(func() (*host, error) { return get(ctx) }, func(got *host) (err error) {
+		h = got
+		id, c, err = h.beginStream(ctx)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}

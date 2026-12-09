@@ -237,6 +237,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		GatewayMode:             "off",
 		QuotaReads:              "asked",
 		SearchAll:               true,
+		SearchFetch:             true,
 		SearchCount:             9,
 		PageReader:              "crawl-search:crawl",
 		NoAccountDiscovery:      true,
@@ -307,6 +308,8 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.NoSavingsCard = true  // a small savings card's ×, settings/savings
 	was.NoSavingsPanel = true // the Routing groups page's panel's Hide, settings/savings
 	was.NoGroupSavings = true // a group's saving line's Hide this line, settings/savings
+	was.NoGroupTokens = true  // a group's Tokens row's Hide this line, settings/group-tokens
+	was.OpenInTray = true     // General's Advanced Show window when magpie opens, settings/open-window
 	if err := settings.Save(was); err != nil {
 		t.Fatal(err)
 	}

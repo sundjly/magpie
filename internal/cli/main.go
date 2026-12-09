@@ -39,6 +39,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
 	"github.com/yetone/magpie/internal/tuitools"
 	// the settings MCP server's tools (gateway.SettingsMCP)
 	_ "github.com/yetone/magpie/internal/settingsmcp"
@@ -172,12 +173,13 @@ const usage = `magpie — one place to pick every agent's model
   magpie gateway-key accounts <id> [all|<provider>/<account>|<provider>/!<account>|@<group>|!@<group> ...]   the accounts a key may use, or keeps out
   magpie gateway-key groups [add <name> <account>...|set <group> <account>...|rename <group> <name>|remove <group>]   named account groups a key's accounts can name
   magpie gateway-key quotas <id> [on|off]   whether a key held to a budget, models or accounts is told the quotas of what it may use
+  magpie gateway-key kinds <id> [all|chat]   whether a key's /v1/models lists its image, video, embedding and rerank models too
   magpie gateway-key concurrency <id> [<n>|off]   at most n of a key's requests at once; the rest wait their turn
   magpie gateway-key sessions <id> [<n>|off]   at most n of a key's conversations at once; a new one past them is turned away until one has been idle 30 minutes
   magpie gateway-key mcp <id> [all|none|<server>|<server>/<tool> ...]   the MCP servers and tools a key may use
   magpie gateway-key access <id> [read-only|full]   read-only: the key reads quotas and usage (GET /, /v1/magpie/quotas, /v1/magpie/usage) and uses no model, MCP server or write
   magpie gateway-key admin <id> [off|local|any]   let the key manage providers, accounts and gateway keys through /v1/magpie/admin/ (local: from this computer only)
-  magpie gateway-key memory <id> [on|off]   let the key's agents on other computers read and save Magpie Memory
+  magpie gateway-key memory <id> [on|off]   let the key's agents on other computers read and save Magpie Memory, and be given the Library's skills whatever models, accounts or budget it is held to
   magpie gateway-key move <id> <place>   put a key at a place in the list (from 1), the order list and the app show them in
   magpie gateway-key issue --ttl 1h [--name n] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] [--json]
                                          a short-lived key (1m to 30 days) that stops working by itself; --from holds it to a key that issues keys; prints the key
@@ -259,7 +261,7 @@ func Main(v string) {
 		// with the agent's HOME (an account's own), where magpie has no
 		// folders and makes none
 		if err := tuihelper.Run(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "magpie:", err)
+			fmt.Fprintln(os.Stderr, "magpie:", termsafe.Text(err.Error()))
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -269,7 +271,7 @@ func Main(v string) {
 		// MCP server tui-helper names). Like the helper, it runs with the
 		// agent's HOME, where magpie makes nothing
 		if err := tuitools.RunMCP(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "magpie:", err)
+			fmt.Fprintln(os.Stderr, "magpie:", termsafe.Text(err.Error()))
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -322,7 +324,7 @@ func Main(v string) {
 			code = e.code
 		}
 		if msg := err.Error(); msg != "" {
-			fmt.Fprintln(os.Stderr, "magpie:", msg)
+			fmt.Fprintln(os.Stderr, "magpie:", termsafe.Text(msg))
 		}
 		exit(code)
 	}
@@ -695,7 +697,7 @@ func run(args []string) error {
 	gateway.WhileServing = append(gateway.WhileServing, gateway.KeepBucketArchiveBounded)
 	if len(args) == 0 {
 		if hasGUI {
-			return runGUI(true, "")
+			return runOpened()
 		}
 		gateway.Serves = "tui"
 		return runTUI()
@@ -1032,7 +1034,7 @@ func showField(a *agent.Agent, f *agent.Field) error {
 func disconnect(a *agent.Agent) error {
 	before := a.Values()
 	linked := agent.LinkedOf(a)
-	if err := a.Disconnect(); err != nil {
+	if err := a.Leave(); err != nil {
 		return err
 	}
 	now := a.Values()

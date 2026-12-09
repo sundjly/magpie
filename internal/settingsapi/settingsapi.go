@@ -312,6 +312,12 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	} else {
 		in.NoSavingsCard, in.NoSavingsPanel, in.NoGroupSavings = cur.NoSavingsCard, cur.NoSavingsPanel, cur.NoGroupSavings
 	}
+	// nor whether the routing groups' Tokens rows are shown, set by the
+	// row's own Hide this line and its row in General's Advanced alone
+	in.NoGroupTokens = cur.NoGroupTokens
+	// nor whether a plain open of magpie shows its window, set by its row
+	// in General's Advanced alone
+	in.OpenInTray = cur.OpenInTray
 	// nor whether a Quit asks first while agents go through magpie
 	// (zhujiu on Discord), which the Quit question sets too
 	if _, sent := fields["quitNoAsk"]; !sent {
@@ -434,6 +440,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.QuotaLeft = cur.QuotaLeft
 	in.QuotaReads = cur.QuotaReads               // set on its own (quota-reads)
 	in.SearchAll = cur.SearchAll                 // set on its own (search-all)
+	in.SearchFetch = cur.SearchFetch             // and this (search-fetch)
 	in.SearchCount = cur.SearchCount             // and so is this (search-count)
 	in.PageReader = cur.PageReader               // and this (page-reader)
 	in.UsageOrder = cur.UsageOrder               // the Usage page's, dragged there

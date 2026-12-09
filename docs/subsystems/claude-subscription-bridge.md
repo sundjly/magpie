@@ -66,6 +66,55 @@ FrierenF on Discord). A run as anyone else has its env as before. Only the
 bridge's run gets it; the warm-up and `/usage` runs don't skip
 permissions.
 
+When **Settings › Models › Web search › Advanced › Fetch pages in search
+turns** (`settings.SearchFetch`, `POST /api/settings/search-fetch`, off by
+default) is enabled, a Claude Code search turn whose client offered no
+URL-fetching tool of its own (`clientOffersFetch`, hosted server-side
+`web_fetch_*` without `input_schema` excluded) and that is not magpie's own
+searcher sub-request is also given magpie's guarded `web_fetch` MCP tool
+(`bridgeFetchTool`), whether `SearchAll` is off (`WebSearch` + `web_fetch`)
+or on (`web_search` + `web_fetch`). The call runs inside the gateway via
+`runWebFetch` within a 55-second tool timeout (`readPage` uses up to 20s
+for the configured `PageReader` plus up to 30s for `publicClient`, 50s at
+most; timeouts and refusals return an `isError` tool result so Claude Code
+continues answering). The client is never handed magpie's call (no
+`tool_use` or separate fetch billing). An Anthropic-format client is shown
+each fetch that ran as Anthropic's own `web_fetch` shows one (ab18x on
+Discord; `search_fetch_card.go`, `KFetch`): a `server_tool_use` named
+`web_fetch` with `{"url"}` (and the `offset` and `max_chars` of a piece
+of a long page, so its pieces' cards differ), then a `web_fetch_tool_result` holding a
+`web_fetch_result` (the URL read, the page's title, and its first 500
+characters as a text `document`, never the page) or a
+`web_fetch_tool_result_error` (`invalid_tool_input`, `url_not_accessible`,
+or `unavailable` for the key's budget, which says nothing of the key). A
+Chat or Responses client is shown nothing. The card's ids start
+`srvtoolu_magpiefetch_` (`fetchCardMark`). Sent back in a history, the
+cards are dropped where every server-tool block is (`readAdvised`), so the
+bridge and translated upstreams never see them; a Messages upstream given
+the client's body as it came (passthrough and `count_tokens`) has them cut
+out by `ownCardsOut` (with magpie's `web_search` cards, whose ids are
+`srvtoolu_` and `newID`'s 24 lowercase hex digits, `ownCardID`), which
+leaves Anthropic's own base62 `srvtoolu_01…` blocks alone
+(`TestFetchCardsNeverReachAnUpstream`). A client that replays server
+blocks only to Anthropic's own host (Kelivo through a relay) sends a card
+back as its own `tool_use` with the card's id and a `tool_result` cut to
+4000 characters; `readAdvised` and `ownCardsOut` drop that pair, and a
+user message of its results alone, as the card it was (`ownCardCall`,
+never the advisor's), so the run that showed the card goes on instead of
+a new Claude Code told the whole conversation
+(`TestClaudeKelivoCardsKeepTheRun`). Claude Code's TUI draws no
+card for a `web_fetch` or `web_search` server block, and its `WebSearch`
+tool counts each `server_tool_use`, a fetch card too, as a search. Fetches
+are held to the caller gateway key's budget (not
+`access.Key.MCP`; when over budget, magpie logs the refusal locally and
+sends only the neutral unavailable message to the model), and refuse
+loopback (IPv4, IPv6, and names resolving to it), RFC1918/IPv6 ULA LAN,
+link-local, and cloud metadata addresses unless listed in
+`settings.FetchPrivate`. If `SearchFetch` is turned off or a later turn
+omits search while reusing the same process, `fetchNames` still hides and
+refuses any lingering `web_fetch` call inside magpie instead of forwarding
+it to the client (`TestClaudeSearchFetch*`).
+
 A run asks Claude Code for the model by `claudeRunName`. A Claude model
 of the 5 generation or later that Claude Code doesn't know (Fable 5.2 on
 2.1.316) is asked for by its `[1m]` name. By its own name Claude Code
@@ -98,6 +147,18 @@ SOCKS proxy is refused before Claude Code starts, with an error that says
 to use an http:// proxy. The `settings.json` env that magpie writes for the
 user's own Claude Code sessions leaves a SOCKS proxy out (see
 [Providers and accounts](providers-accounts.md)).
+
+The sign-in's token exchange is Claude Code's, through that proxy:
+after the browser comes back to its own listener, it trades the code at
+platform.claude.com and reads the account at api.anthropic.com. A proxy
+that hangs up on that CONNECT ends `auth login` with https-proxy-agent's
+"Proxy connection ended before receiving CONNECT response" (one that
+answers it with an error, "proxy refused the connection"), and the page in
+the browser says "canceled or failed" after the exchange, not before.
+magpie adds which proxy and host, and what to do, to that line
+(`claudeProxySaid`), and the sign-in's Test asks those hosts through the
+proxy (`provider.SignInHosts`), so a proxy that carries other sites but
+not Anthropic's fails the Test too (YaCo on Discord).
 
 A saved account added by a setup-token (see [Providers and accounts](providers-accounts.md)) has no sign-in in its config directory. `inClaudeDir`, which builds the env of every run in a saved account's directory (a turn's run, the warm-up, `askClaude`, `/usage`), drops any `CLAUDE_CODE_OAUTH_TOKEN` it was given and sets it to `provider.ClaudeDirToken(configDir)` when that directory is a token account's: the token reaches the real Claude Code there and nowhere else, never on its command line, never in a log, and never to Claude Code's own account. magpie asks Anthropic nothing with it; the entrypoint and everything else about the run are as for any account.
 
@@ -242,7 +303,10 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   took the helper's own standard handles (the bridge's pipes) and drew
   into them rather than the console (tried on Windows 11 26200). An npm
   install's `claude.cmd` is run by cmd.exe with its arguments quoted as
-  the `-p` run's (`proc.Command`). Ending, the helper closes the console
+  the `-p` run's (`proc.Command`), and so is the `claude.cmd` beside a
+  `claude.ps1` that a PATHEXT listing .PS1 first has the lookup name
+  (#9190; a script with no such sibling runs under Windows PowerShell).
+  Ending, the helper closes the console
   (Claude Code is told as a closed window tells it) and kills it after
   3s. Its `-p` fallback runs Claude Code as a child, since Windows has no
   exec. A Claude Code in WSL is run the same way, through `wsl.exe` in
@@ -477,9 +541,16 @@ full the conversation is, and each message re-sent what the one before
 it had: summed, a reply after a ToolSearch read 1,154,857 cached tokens
 for a 577k conversation and Claude Code compacted early (sleepy_shibe on
 Discord). The earlier messages' prompts go in `Usage.Deferred`, billed in
-the ledger and never told. The translated route's tries (the empty reply
-asked again, a loop's re-ask, a cut reply's continuation) and web search
-rounds tell theirs the same way (#5115). A later message's prompt counts
+the ledger and told apart as `usage.magpie_deferred` on every route and
+format (Anthropic, Chat, Responses, and the bridge): `magpie_deferred` is
+for billing only and never counts toward context window size, while the
+standard input and cache fields remain the last message's context size
+(#9584; omitted when there is no `Deferred`). Claude Code's own
+`WebSearch` results also increment `Usage.searches`, reported on
+Anthropic replies as `usage.server_tool_use.web_search_requests` (magpie's
+free `web_fetch` cards do not). The translated route's tries (the empty
+reply asked again, a loop's re-ask, a cut reply's continuation) and web
+search rounds tell their `Deferred` the same way (#5115, #9584). A later message's prompt counts
 replace the earlier's, a zero too (`Usage.restart`), so a field the later
 one reads nothing in is not left at the earlier's (`TestClaudeOwnCallReplyTellsLastPrompt`,
 `TestClaudeTUILateMessagePromptNotTold`, `TestRetriedReplyTellsLastPrompt`,
@@ -2341,6 +2412,17 @@ of the prompt, which would change it, and Anthropic's cache with it,
 whenever a file changes. The system prompt magpie sends is unchanged; only
 the folder Claude Code runs in is.
 
+Every run, a caller's turn and a one-off, is given
+`CLAUDE_CODE_DISABLE_ARTIFACT=1` (`cleanClaudeEnvTTL`), in place of any
+inherited value, and `claudeEnvVars` forwards it into WSL too. The run has
+no Artifact tool, but while that tool is eligible Claude Code's interactive
+mode names a scratchpad directory in its environment (2.1.334). The model
+can put the caller's files there through the caller's tools, and
+`removeSession` removes the directory with the session (#8651). This
+disables Artifact's scratchpad path, not the separate `tengu_scratch`
+feature flag. `TestClaudeRunsDisableArtifact` and
+`TestClaudeArtifactSettingReachesWSL` hold the environment contract.
+
 A run's sessions are saved in that folder's project
 (`<config>/projects/<the caller's folder>`), beside the user's own Claude
 Code sessions there when the run is on the user's own sign-in. Claude
@@ -2730,6 +2812,15 @@ again as the reply begins (`relay`'s `begin`), once the turn's own
 `rate_limit_event` is in. A run on Claude Code's own home that has moved to
 another account says nothing (`ClaudeCodeMovedOff`), as its event isn't
 kept either.
+
+The event is also what makes good the reading claim the request took with
+its lane (`lanes.began`, `readClaim`): a turn back by then is counted in
+the account's reading only once an event tells a window
+(`NoteClaudeLimitsWithOverage` says true), so one telling none, or
+overage alone, or no event at all leaves it outside, as a Codex reply
+without its headers does (#9148). The run holds the claim of the request
+it answers now (`runTold`, a tool result's continuation, a resumed run).
+`TestClaudeReadingClaim` and `TestClaudeReadingClaimWaitsForUsage`.
 Each window also gets its `anthropic-ratelimit-unified-<window>-status`
 (`allowed`, `allowed_warning` or `rejected`) when Claude Code told one
 for it (gakiclin1 on X): the window's own in the event's

@@ -112,6 +112,12 @@ type Settings struct {
 	// on its own; Routing savings Off hides the line too, and On clears
 	// it with the others: On shows everything Off hid (OnurBennm on X).
 	NoGroupSavings bool `json:"noGroupSavings,omitempty"`
+	// NoGroupTokens keeps the Tokens row of every routing group's card
+	// away, the plan bars kept: the row's right-click Hide this line, or
+	// Settings › General › Advanced (chen on Discord, 12-09). Set by
+	// /api/settings/group-tokens only; a save of the Settings page never
+	// changes it. Off means shown, as magpie opens.
+	NoGroupTokens bool `json:"noGroupTokens,omitempty"`
 	// Contrast is Increase contrast, as the system's: darker text, edges
 	// that read at 3:1 and plainer selection, for low vision
 	// (usrname1833 on Discord). "" follows the system's
@@ -224,6 +230,15 @@ type Settings struct {
 	// default. A new install, with no file, is settled from the start.
 	// Every save writes it.
 	DockSettled bool `json:"dockSettled,omitempty"`
+	// OpenInTray is Settings › General › Advanced › Show window when
+	// magpie opens, Off: a plain open of magpie (the Finder, the Dock, the
+	// Start menu, a desktop entry, another app's updater relaunching it)
+	// shows the tray or menu bar icon alone, as a start at login does
+	// (Alex on Discord, a third-party updater's relaunch). Opening magpie
+	// again while it runs, or its icon, still shows the window. Off by
+	// default, so the window comes up as it always has. Set by
+	// /api/settings/open-window only; this computer's own (KeepOwn).
+	OpenInTray bool `json:"openInTray,omitempty"`
 	// Proxy for magpie's own requests to vendors: "" follows the
 	// environment and then the system, "direct" uses none, anything else
 	// is the proxy (http://, https:// or socks5://; host:port means http).
@@ -911,6 +926,12 @@ type Settings struct {
 	// as for a model that can't, and the provider is sent no search tool.
 	// Only while magpie can search for it (gateway.magpieSearches).
 	SearchAll bool `json:"searchAll,omitempty"`
+	// SearchFetch gives magpie's guarded web_fetch tool to a search turn
+	// whose model has no fetch tool of its own (Claude subscriptions for
+	// now, #9030) and whose client offered none, reading pages with
+	// PageReader (else magpie's own fetch). Off by default: a fetched
+	// page's text can steer the model into fetching other URLs.
+	SearchFetch bool `json:"searchFetch,omitempty"`
 	// SearchCount is how many pages a client's search is answered with
 	// when it names no count, as Claude Code's WebSearch and Codex's
 	// web_search never do (#5545, mdwsk88): from 1 to SearchCountMost, 0
@@ -2316,7 +2337,7 @@ func (s Settings) Compact() int {
 // is shared on the local network and the addresses let in to it, whether
 // the pages are drawn on the GPU (GPURendering), the
 // address Claude Desktop is pointed at (DesktopGateway), what
-// its MCP router says of itself, what this magpie is called (Name), the Dock, gateway mode, whether WSL is
+// its MCP router says of itself, what this magpie is called (Name), the Dock, whether a plain open shows the window (OpenInTray), gateway mode, whether WSL is
 // looked in, whether agents' sign-ins are read, when allowances are read, the terminal app a session resumes
 // in, the quick panel's shortcut, whether the local masking model is on
 // (it is downloaded on this computer alone), how many Claude Code processes may run (its memory),
@@ -2331,7 +2352,7 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.UIFont, s.CodeFont, s.FallbackFont = cur.UIFont, cur.CodeFont, cur.FallbackFont
 	s.Window, s.Proxy, s.Port, s.Dock, s.DockWindow, s.Lightweight = cur.Window, cur.Proxy, cur.Port, cur.Dock, cur.DockWindow, cur.Lightweight
 	s.GPURendering = cur.GPURendering
-	s.DockNever, s.DockSettled = cur.DockNever, cur.DockSettled
+	s.DockNever, s.DockSettled, s.OpenInTray = cur.DockNever, cur.DockSettled, cur.OpenInTray
 	s.ProxyCustom, s.Proxies, s.ProxyNames = cur.ProxyCustom, cur.Proxies, cur.ProxyNames
 	s.PluginProxy, s.PluginProxyCustom = cur.PluginProxy, cur.PluginProxyCustom
 	s.UpdateProxy, s.UpdateProxyCustom = cur.UpdateProxy, cur.UpdateProxyCustom
